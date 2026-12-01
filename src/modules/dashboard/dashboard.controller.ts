@@ -304,6 +304,30 @@ export class DashboardController {
     );
   }
 
+    @Get('leads-cierre-general')
+  @UseGuards(JwtAuthGuard)
+  contarLeadsCierreGeneral(
+    @Query('fecha_inicio') fechaInicio?: string,
+    @Query('fecha_fin') fechaFin?: string,
+    @Query('id_asesor') idAsesor?: string,
+  ) {
+    const {
+      fechaInicio: pFechaInicio,
+      fechaFin: pFechaFin,
+    } = this.obtenerRangoFechas(
+      fechaInicio,
+      fechaFin,
+    );
+
+    const pIdAsesor = this.validarIdAsesor(idAsesor);
+
+    return this.dashboardService.contarLeadsCierreGeneral(
+      pFechaInicio,
+      pFechaFin,
+      pIdAsesor,
+    );
+  }
+
   // =========================================================
   // 2. TOTAL DE LEADS
   // =========================================================

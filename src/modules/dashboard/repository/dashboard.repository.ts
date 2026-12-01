@@ -177,6 +177,24 @@ export class DashboardRepository {
     return result;
   }
 
+
+    // =========================================================
+  async fn_dashboard_leads_cierre_general(
+    fechaInicio: string | null,
+    fechaFin: string | null,
+    idAsesor: number | null,
+  ) {
+    const result = await this.dataSource.query(
+      `
+        SELECT *
+        FROM fn_dashboard_leads_cierre_general($1, $2, $3)
+      `,
+      [fechaInicio, fechaFin, idAsesor],
+    );
+
+    return result;
+  }
+
   // =========================================================
   // 2. TOTAL DE LEADS
   // =========================================================

@@ -220,6 +220,31 @@ export class DashboardService {
   }
 
 
+    // =========================================================
+  async contarLeadsCierreGeneral(
+    fechaInicio: string | null,
+    fechaFin: string | null,
+    idAsesor: number | null,
+  ) {
+    try {
+      return await this.dashboardRepository
+        .fn_dashboard_leads_cierre_general(
+          fechaInicio,
+          fechaFin,
+          idAsesor,
+        );
+    } catch (error) {
+      console.error(
+        'Error al contar leads en cierre:',
+        error,
+      );
+
+      throw new InternalServerErrorException(
+        'Error al contar leads en cierre',
+      );
+    }
+  }
+
 
   // =========================================================
   // 3. CIERRES POR PROYECTO
