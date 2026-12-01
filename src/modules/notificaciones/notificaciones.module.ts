@@ -12,6 +12,6 @@ import { NotificacionesService } from "./notificaciones.service";
     NotificacionesRepository,
  
   ],
-  exports: [NotificacionesService],
+  exports: [NotificacionesService,NotificacionesGateway],
 })
 export class NotificacionesModule {}

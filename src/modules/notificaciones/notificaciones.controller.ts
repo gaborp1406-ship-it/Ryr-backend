@@ -29,4 +29,6 @@ export class NotificacionesController {
   eliminarTodasLeidas(@Param('idAsesor', ParseIntPipe) idAsesor: number) {
     return this.notificacionesService.eliminarTodasLeidas(idAsesor);
   }
+
+  
 }

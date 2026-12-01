@@ -46,4 +46,10 @@ export class NotificacionesGateway
       .to(`asesor_${idAsesor}`)
       .emit('lead-perdido', { id_lead: idLead });
   }
+  // notificaciones.gateway.ts
+emitirRecordatorio(idAsesor: number, recordatorio: any) {
+  this.server
+    .to(`asesor_${idAsesor}`)
+    .emit('recordatorio', recordatorio);
+}
 }

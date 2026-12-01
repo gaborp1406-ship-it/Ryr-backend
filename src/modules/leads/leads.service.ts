@@ -1,16 +1,20 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { LeadRepository } from './repository/lead.repository';
 import { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICrearLead, IImportarLeads, IListarClientesPotenciales, IListarEtapas, IReasignarLead } from './interface/leads.interface';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { NotificacionesGateway } from '../notificaciones/notificaciones.gateway';
 import { NotificacionesService } from '../notificaciones/notificaciones.service';
 import { ICrearNotificacion } from '../notificaciones/notificaciones.interface';
+import { RecordatoriosService } from '../recordatorios/recordatorios.service';
+import * as ExcelJS from 'exceljs';
+import { ILeadsSemana, ILeadsSemanalFila } from './interface/leads-semanal-ryr.interface';
+import { LeadsSemanalRyrQueryDto } from './dto.ts/leads-semanal-ryr.dto';
 
 @Injectable()
 export class LeadService {
   constructor(private leadRepository: LeadRepository,
     private readonly notificacionesService: NotificacionesService,
-
+    private readonly RecordatoriosService: RecordatoriosService,
     @Inject("SUPABASE_CLIENT")
     private readonly supabase: SupabaseClient,
   ) { }
@@ -271,6 +275,43 @@ export class LeadService {
     return resultados;
   }
 
+  async leadsSemanalRyr(
+    data: LeadsSemanalRyrQueryDto,
+  ): Promise<ILeadsSemana[]> {
+    try {
+      if (data.fecha_fin < data.fecha_inicio) {
+        throw new BadRequestException(
+          'La fecha fin no puede ser menor a la fecha inicio',
+        );
+      }
+
+      const filas = await this.leadRepository.leads_semanal_ryr(data);
+
+      // Agrupa las filas por semana: 7 días + 1 fila de total
+      const semanas = new Map<string, ILeadsSemana>();
+
+      for (const fila of filas) {
+        if (!semanas.has(fila.semana_inicio)) {
+          semanas.set(fila.semana_inicio, {
+            semana_inicio: fila.semana_inicio,
+            semana_fin: fila.semana_fin,
+            dias: [],
+            total: null as unknown as ILeadsSemanalFila,
+          });
+        }
+        const semana = semanas.get(fila.semana_inicio)!;
+        if (fila.es_total) semana.total = fila;
+        else semana.dias.push(fila);
+      }
+
+      return [...semanas.values()];
+    } catch (error) {
+      console.log('Error al obtener leads semanales RYR:', error);
+      throw error;
+    }
+  }
+
+
 
   async asignarLeadsReservados(data: IAsignarLeadsReservados) {
     try {
@@ -469,6 +510,167 @@ export class LeadService {
       throw error;
     }
   }
+  async embudoCliente(idLead: number) {
+    try {
+      const embudo = await this.leadRepository.embudoCliente(idLead);
+      if (!embudo) throw new NotFoundException('No se encontró el lead.');
+      return embudo;
+    } catch (error) {
+      console.log('Error al obtener embudo:', error);
+      throw error;
+    }
+  }
+
+  async exportarClientesPotenciales(
+    fechaInicio?: string,
+    fechaFin?: string,
+    idAsesor?: number
+  ): Promise<Buffer> {
+    try {
+      const rows = await this.leadRepository.exportarClientesPotenciales(
+        fechaInicio,
+        fechaFin,
+        idAsesor
+      );
+
+      // Máximos para columnas dinámicas (mínimos = los de la plantilla)
+      const maxReg = Math.max(3, ...rows.map((r) => (r.registros ?? []).length));
+      const maxCom = Math.max(2, ...rows.map((r) => (r.comentarios ?? []).length));
+      const maxAct = Math.max(2, ...rows.map((r) => (r.actividades ?? []).length));
+
+      type Col = { group: string; header: string; get: (r: any) => any };
+      const cols: Col[] = [];
+
+      // ASIGNACIÓN
+      cols.push(
+        { group: 'ASIGNACIÓN', header: 'FECHA DE INGRESO', get: (r) => r.fecha_ingreso },
+        { group: 'ASIGNACIÓN', header: 'FUENTE', get: (r) => r.fuente },
+        { group: 'ASIGNACIÓN', header: 'PROYECTO', get: (r) => r.proyecto },
+        { group: 'ASIGNACIÓN', header: 'NOMBRES Y APELLIDOS', get: (r) => r.nombres_apellidos },
+        { group: 'ASIGNACIÓN', header: 'DNI', get: (r) => r.dni },
+        { group: 'ASIGNACIÓN', header: 'TELEFONO', get: (r) => r.telefono }
+      );
+
+      // CONTACTO (dinámico)
+      for (let i = 0; i < maxReg; i++) {
+        cols.push({
+          group: 'CONTACTO',
+          header: `REGISTRO ${i + 1}`,
+          get: (r) => (r.registros ?? [])[i] ?? '',
+        });
+      }
+      for (let i = 0; i < maxCom; i++) {
+        cols.push({
+          group: 'CONTACTO',
+          header: `COMENTARIO ${i + 1}`,
+          get: (r) => (r.comentarios ?? [])[i] ?? '',
+        });
+      }
+
+      // Bloque de una actividad (índice 0 = reunión, 1.. = atención)
+      const actCols = (group: string, idx: number, suffix: string) => {
+        const a = (r: any) => (r.actividades ?? [])[idx] ?? {};
+        cols.push(
+          { group, header: `TITULO${suffix}`, get: (r) => a(r).titulo ?? '' },
+          { group, header: `DESCRIPCION${suffix}`, get: (r) => a(r).descripcion ?? '' },
+          { group, header: `TIPO${suffix}`, get: (r) => a(r).tipo ?? '' },
+          { group, header: `ESTADO${suffix}`, get: (r) => a(r).estado ?? '' },
+          { group, header: `FECHA Y HORA${suffix}`, get: (r) => a(r).fecha_hora ?? '' }
+        );
+      };
+
+      // AGENDAR REUNION = actividad 1
+      actCols('AGENDAR REUNION', 0, '');
+      // ATENCION = actividad 2 en adelante
+      for (let i = 1; i < maxAct; i++) {
+        actCols('ATENCION', i, i === 1 ? '' : ` ${i}`);
+      }
+
+      // NEGOCIACIÓN
+      cols.push(
+        { group: 'NEGOCIACIÓN', header: 'TIPO DE CRÉDITO', get: (r) => r.tipo_credito },
+        { group: 'NEGOCIACIÓN', header: 'PROFORMA ENVIADA', get: (r) => r.proforma_enviada },
+        { group: 'NEGOCIACIÓN', header: 'PRECALIFICACIÓN', get: (r) => r.precalificacion },
+        { group: 'NEGOCIACIÓN', header: 'CARTA DE APROBACIÓN', get: (r) => r.carta_aprobacion },
+        { group: 'NEGOCIACIÓN', header: 'ENVÍO DE DOCS AL BANCO', get: (r) => r.envio_docs_banco },
+        { group: 'NEGOCIACIÓN', header: 'RESULTADO BANCARIO', get: (r) => r.resultado_bancario }
+      );
+
+      // ---------- Excel ----------
+      const workbook = new ExcelJS.Workbook();
+      const ws = workbook.addWorksheet('Hoja1');
+
+      const FIRST_COL = 2; // la plantilla empieza en la columna B
+      const GROUP_ROW = 4;
+      const HEADER_ROW = 5;
+
+      const border: Partial<ExcelJS.Borders> = {
+        top: { style: 'thin' },
+        left: { style: 'thin' },
+        bottom: { style: 'thin' },
+        right: { style: 'thin' },
+      };
+
+      // Fila 4: grupos combinados
+      let start = 0;
+      for (let i = 1; i <= cols.length; i++) {
+        if (i === cols.length || cols[i].group !== cols[start].group) {
+          const c1 = FIRST_COL + start;
+          const c2 = FIRST_COL + i - 1;
+          if (c2 > c1) ws.mergeCells(GROUP_ROW, c1, GROUP_ROW, c2);
+          const cell = ws.getCell(GROUP_ROW, c1);
+          cell.value = cols[start].group;
+          cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          for (let c = c1; c <= c2; c++) {
+            ws.getCell(GROUP_ROW, c).fill = {
+              type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E78' },
+            };
+            ws.getCell(GROUP_ROW, c).border = border;
+          }
+          start = i;
+        }
+      }
+
+      // Fila 5: cabeceras
+      cols.forEach((col, i) => {
+        const cell = ws.getCell(HEADER_ROW, FIRST_COL + i);
+        cell.value = col.header;
+        cell.font = { bold: true };
+        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDDEBF7' } };
+        cell.border = border;
+      });
+
+      // Datos desde la fila 6
+      rows.forEach((r, rIdx) => {
+        cols.forEach((col, cIdx) => {
+          const cell = ws.getCell(HEADER_ROW + 1 + rIdx, FIRST_COL + cIdx);
+          cell.value = col.get(r) ?? '';
+          cell.alignment = { vertical: 'top', wrapText: true };
+          cell.border = border;
+        });
+      });
+
+      // Anchos
+      cols.forEach((col, i) => {
+        ws.getColumn(FIRST_COL + i).width = Math.min(
+          40,
+          Math.max(14, col.header.length + 4)
+        );
+      });
+      ws.views = [{ state: 'frozen', xSplit: FIRST_COL + 4, ySplit: HEADER_ROW }];
+
+      return Buffer.from(await workbook.xlsx.writeBuffer());
+    } catch (error) {
+      console.log('Error al exportar clientes potenciales:', error);
+      throw error;
+    }
+  }
+
+
+
+
   async obtenerLeadsPorEtapaActual(
     idEtapa?: number,
     idAgente?: number,
@@ -494,7 +696,29 @@ export class LeadService {
       throw error;
     }
   }
+  async exportarCierres(
+    fechaInicio?: string,
+    fechaFin?: string,
+    idAsesor?: number
+  ) {
+    try {
+      const result =
+        await this.leadRepository.exportarCierres(
+          fechaInicio,
+          fechaFin,
+          idAsesor
+        );
 
+      return result;
+    } catch (error) {
+      console.log(
+        'Error al exportar cierres:',
+        error
+      );
+
+      throw error;
+    }
+  }
   async validarLeadDuplicado(
     dni: string,
     telefono: string
@@ -762,68 +986,135 @@ export class LeadService {
     }
 
   }
-  async agendarReunion(
-    data: {
-      idAsesor: number;
-      idLead: number;
-      idTipoActividad: number;
-      titulo: string;
-      descripcion: string;
-      fecha: string;
-      hora: string;
-      idUsuarioCreacion: number;
-      lugar_plataforma: string;
-    }
-  ) {
-
+  async agendarReunion(data: {
+    idAsesor: number;
+    idLead: number;
+    idTipoActividad: number;
+    titulo: string;
+    descripcion: string;
+    fecha: string;
+    hora: string;
+    idUsuarioCreacion: number;
+    lugar_plataforma: string;
+    tipo_actividad_nombre?: string | null;   // 👈 nuevo
+    nombre_cliente?: string | null;
+    nombre_proyecto?: string | null;
+  }) {
     try {
+      const { nombre_cliente, nombre_proyecto, tipo_actividad_nombre, ...datosFuncion } = data;
 
-      return await this.leadRepository.agendarReunion(
-        data
-      );
+      const resultado = await this.leadRepository.agendarReunion(datosFuncion);
 
+      if (resultado?.estado === 1 && resultado?.id) {
+        try {
+          await this.RecordatoriosService.programar({
+            id_asesor: data.idAsesor,
+            id_lead: data.idLead,
+            id_actividad: Number(resultado.id),
+            tipo_actividad: tipo_actividad_nombre || 'Reunión',   // 👈 Visita / Videollamada
+            nombre_cliente: nombre_cliente ?? null,
+            nombre_proyecto: nombre_proyecto ?? null,
+            lugar_plataforma: data.lugar_plataforma,               // 👈 Meet, Zoom, etc.
+            fecha_actividad: `${data.fecha} ${data.hora}`,
+          });
+        } catch (error) {
+          console.log('Error programando recordatorio:', error);
+        }
+      }
+
+      return resultado;
     } catch (error) {
-
-      console.log(
-        'Error al agendar reunion:',
-        error
-      );
-
+      console.log('Error al agendar reunion:', error);
       throw error;
     }
-
   }
 
-  async agendarReunionAtencion(
-    data: {
-      idAsesor: number;
-      idLead: number;
-      idTipoActividad: number;
-      titulo: string;
-      descripcion: string;
-      fecha: string;
-      hora: string;
-      idUsuarioCreacion: number;
-      lugar_plataforma: string;
-    }
-  ) {
 
+  async agendarLlamada(data: {
+    idAsesor: number;
+    idLead: number;
+    idTipoActividad: number;
+    titulo: string;
+    descripcion: string;
+    fecha: string;
+    hora: string;
+    idUsuarioCreacion: number;
+    lugar_plataforma: string;
+    nombre_cliente?: string | null;
+    nombre_proyecto?: string | null;
+  }) {
     try {
+      const { nombre_cliente, nombre_proyecto, ...datosFuncion } = data;
 
-      return await this.leadRepository.agendarReunionAtencion(
-        data
-      );
+      const resultado = await this.leadRepository.agendarLlamada(datosFuncion);
 
+      // El recordatorio no debe hacer fallar el agendado
+      if (resultado?.id) {
+        try {
+          await this.RecordatoriosService.programar({
+            id_asesor: data.idAsesor,
+            id_lead: data.idLead,
+            id_actividad: Number(resultado.id),
+            tipo_actividad: 'Llamada',
+            nombre_cliente: nombre_cliente ?? null,
+            nombre_proyecto: nombre_proyecto ?? null,
+            fecha_actividad: `${data.fecha} ${data.hora}`,
+          });
+        } catch (error) {
+          console.log('Error programando recordatorio:', error);
+        }
+      }
+
+      return resultado;
     } catch (error) {
-
-      console.log(
-        'Error al agendar reunion:',
-        error
-      );
-
+      console.log('Error al agendar llamada:', error);
       throw error;
     }
+  }
 
+  async agendarReunionAtencion(data: {
+    idAsesor: number;
+    idLead: number;
+    idTipoActividad: number;
+    titulo: string;
+    descripcion: string;
+    fecha: string;
+    hora: string;
+    idUsuarioCreacion: number;
+    lugar_plataforma: string;
+    tipo_actividad_nombre?: string | null;
+    nombre_cliente?: string | null;
+    nombre_proyecto?: string | null;
+  }) {
+    try {
+      // Estos tres campos son solo para el recordatorio: la función SQL no los recibe
+      const { nombre_cliente, nombre_proyecto, tipo_actividad_nombre, ...datosFuncion } = data;
+
+      const resultado = await this.leadRepository.agendarReunionAtencion(datosFuncion);
+
+      // El recordatorio no debe hacer fallar el agendado
+      if (resultado?.id) {
+        try {
+          await this.RecordatoriosService.programar({
+            id_asesor: data.idAsesor,
+            id_lead: data.idLead,
+            id_actividad: Number(resultado.id),
+            tipo_actividad: tipo_actividad_nombre || 'Reunión',
+            nombre_cliente: nombre_cliente ?? null,
+            nombre_proyecto: nombre_proyecto ?? null,
+            lugar_plataforma: data.lugar_plataforma,
+            fecha_actividad: `${data.fecha} ${data.hora}`,
+          });
+        } catch (error) {
+          console.log('Error programando recordatorio:', error);
+        }
+      }
+
+      return resultado;
+    } catch (error) {
+      console.log('Error al agendar reunion:', error);
+      throw error;
+    }
   }
 
   async listarActividadesAsesores(
@@ -868,24 +1159,35 @@ export class LeadService {
   }
 
 
-  async actualizarFechaHoraActividad(
-    idActividad: number,
-    fecha: string,
-    hora: string,
-  ) {
+  async actualizarFechaHoraActividad(idActividad: number, fecha: string, hora: string) {
     try {
-      return await this.leadRepository.actualizarFechaHoraActividad(
-        idActividad,
-        fecha,
-        hora,
-      );
-    } catch (error) {
-      console.log(
-        'Error al actualizar fecha y hora de la actividad:',
-        error,
-      );
+      const resultado = await this.leadRepository.actualizarFechaHoraActividad(idActividad, fecha, hora);
 
+      const idNueva = Number(resultado?.[0]?.fn_reprogramar_actividad);
+      console.log('Reprogramar -> id nueva:', idNueva);   // temporal
+
+      if (idNueva) {
+        try {
+          await this.RecordatoriosService.reprogramar(idActividad, idNueva, fecha, hora);
+        } catch (error) {
+          console.log('Error reprogramando recordatorio:', error);
+        }
+      }
+      return resultado;
+    } catch (error) {
+      console.log('Error al actualizar fecha y hora de la actividad:', error);
       throw error;
+    }
+  }
+  async registrarFinActividad(idActividad: number, fecha: string, hora: string) {
+    try {
+      const ok = await this.leadRepository.registrarFinActividad(idActividad, fecha, hora);
+      return { ok, detalle: 'Fecha de fin registrada correctamente' };
+    } catch (error: any) {
+      console.log('Error al registrar fin de actividad:', error);
+      throw new BadRequestException(
+        error?.driverError?.message ?? 'No se pudo registrar la fecha de fin',
+      );
     }
   }
   async finalizarEtapaContactoAgendarReunion(data: {

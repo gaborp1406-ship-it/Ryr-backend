@@ -1,13 +1,28 @@
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
+import { DataSource } from 'typeorm';
 import { BotService } from './bot.service';
 import type { Salida, RespuestaBot, LeadPayload } from './bot.service';
-import { LeadService } from '../leads/leads.service';
+
+/** Acciones de fn_crear_lead_v7 en las que NO se creó lead: el caso va a bot_reservaciones */
+const ACCIONES_SIN_LEAD = ['SIN_ASESOR_ACTIVO', 'PENDIENTE_ASESOR_NO_ACTIVO', 'ASESOR_INVALIDO'];
+
+interface ResultadoLeadCRM {
+    id_lead: string | null;
+    id_cliente: string | null;
+    id_asesor: number | null;
+    accion: string;
+    debe_notificar: boolean;
+    id_lead_anterior: string | null;
+    id_asesor_anterior: number | null;
+    id_usuario_notificacion: number | null;
+    mensaje: string;
+}
 
 /**
  * Conecta el número de WhatsApp del BOT (el de R&R) con BotService (la IA "ARIA").
  *   cliente -> webhook -> BotService -> respuestas por WhatsApp
- *   al completar -> en horario: API crear lead (uno por proyecto); fuera de horario: tabla bot_reservaciones
+ *   al completar -> en horario: fn_crear_lead_v7 (uno por proyecto); fuera de horario: tabla bot_reservaciones
  *   al derivar -> resumen de la conversación con IA, impreso SOLO en consola (el cliente no lo recibe)
  */
 @Injectable()
@@ -25,7 +40,7 @@ export class BotWaService {
 
     constructor(
         private readonly bot: BotService,
-        private readonly leadService: LeadService,
+        private readonly dataSource: DataSource,
     ) { }
 
     private get botPhoneId(): string | undefined {
@@ -38,6 +53,17 @@ export class BotWaService {
 
     private get headers() {
         return { Authorization: `Bearer ${process.env.WA_TOKEN}` };
+    }
+
+    /**
+     * Asesor fijo para los leads del bot (BOT_ID_ASESOR en el .env).
+     * Si no está definido o está vacío => null => la función aplica rotación automática.
+     */
+    private get idAsesorBot(): number | null {
+        const raw = (process.env.BOT_ID_ASESOR ?? '').trim();
+        if (!raw) return null;
+        const v = Number(raw);
+        return Number.isInteger(v) && v > 0 ? v : null;
     }
 
     // ───────────────────────── entrada ─────────────────────────
@@ -300,12 +326,35 @@ export class BotWaService {
         }
     }
 
+    // ───────────────────────── crear lead en el CRM ─────────────────────────
+
+    /**
+     * Llama a fn_crear_lead_v7.
+     *  - idAsesor != null -> el lead se crea con ese asesor (si es válido y está activo/ocupado)
+     *  - idAsesor == null -> rotación automática
+     */
+    private async crearLeadCRM(d: {
+        idAsesor: number | null;
+        idProyecto: number;
+        nombre: string;
+        dni: string | null;
+        telefono: string;
+        idFuente: number;
+        usuario: number;
+    }): Promise<ResultadoLeadCRM | undefined> {
+        const rows = await this.dataSource.query(
+            `SELECT * FROM public.fn_crear_lead_v7($1::int, $2::int, $3::varchar, $4::varchar, $5::varchar, $6::int, $7::int)`,
+            [d.idAsesor, d.idProyecto, d.nombre, d.dni, d.telefono, d.idFuente, d.usuario],
+        );
+        return rows[0];
+    }
+
     // ───────────────────────── derivar al asesor ─────────────────────────
 
     /**
      * Dentro del horario de atención (hora de Perú: L-S 9:00-20:00, Dom 9:30-18:30) crea un lead por proyecto.
-     * Fuera de horario, o si no hay teléfono / proyecto / falla el CRM, guarda el caso en bot_reservaciones
-     * para derivarlo manualmente después. NO se envía saludo del asesor: él escribe por su cuenta.
+     * Fuera de horario, o si no hay teléfono / proyecto / asesor disponible / falla el CRM, guarda el caso
+     * en bot_reservaciones para derivarlo manualmente después. NO se envía saludo del asesor: él escribe por su cuenta.
      * Devuelve una línea por proyecto para el resumen de consola.
      */
     private async derivar(idWhatsapp: string, r: RespuestaBot): Promise<string[]> {
@@ -348,28 +397,48 @@ export class BotWaService {
             if (!p.id_proyecto) { await guardar(p, 'SIN_PROYECTO', etiqueta); continue; }
             if (!configurado) { await guardar(p, 'ERROR_CRM', etiqueta); continue; }
 
-            const data: Parameters<LeadService['crearLead']>[0] = {
-                id_asesor: 7,
-                id_proyecto: Number(p.id_proyecto),
-                nombre_cliente:
-                    [p.nombres, p.apellidos].filter(Boolean).join(' ').trim() || 'Cliente WhatsApp',
-                dni_cliente: p.numero_documento ?? null,
-                telefono_cliente: String(p.telefono).replace(/\D/g, '').slice(-9), // 9 dígitos, como en el CRM
-                id_fuente: idFuente,
-                usuario_creacion: usuario,
-            };
+            const nombre =
+                [p.nombres, p.apellidos].filter(Boolean).join(' ').trim() || 'Cliente WhatsApp';
 
-            let result: any;
+            let res: ResultadoLeadCRM | undefined;
             try {
-                result = await this.leadService.crearLead(data);
+                res = await this.crearLeadCRM({
+                    idAsesor: this.idAsesorBot, // null => rotación
+                    idProyecto: Number(p.id_proyecto),
+                    nombre,
+                    dni: p.numero_documento ?? null,
+                    telefono: String(p.telefono).replace(/\D/g, '').slice(-9), // 9 dígitos, como en el CRM
+                    idFuente,
+                    usuario,
+                });
             } catch (e: any) {
-                this.logger.error(`crearLead falló (${etiqueta}): ${e?.message} | data=${JSON.stringify(data)}`, e?.stack);
+                this.logger.error(`fn_crear_lead_v7 falló (${etiqueta}): ${e?.message}`, e?.stack);
                 await guardar(p, 'ERROR_CRM', etiqueta);
                 continue;
             }
 
-            this.logger.log(`crearLead (${etiqueta}) -> accion=${result?.accion} id_lead=${result?.id_lead ?? '-'}`);
-            resultados.push(`${etiqueta}: ${result?.accion ?? 'sin respuesta'}${result?.id_lead ? ` (lead ${result.id_lead})` : ''}`);
+            if (!res) {
+                await guardar(p, 'ERROR_CRM', etiqueta);
+                continue;
+            }
+
+            this.logger.log(
+                `lead (${etiqueta}) -> accion=${res.accion} id_lead=${res.id_lead ?? '-'} asesor=${res.id_asesor ?? '-'}`,
+            );
+
+            // No se creó lead (sin asesor activo, asesor inválido...): que el caso no se pierda
+            if (ACCIONES_SIN_LEAD.includes(res.accion) || (!res.id_lead && res.accion !== 'ALERTA')) {
+                await guardar(p, res.accion, etiqueta);
+                continue;
+            }
+
+            // TODO notificación: la función solo DEVUELVE debe_notificar / id_asesor_anterior / mensaje.
+            // Si el antiguo LeadService.crearLead enviaba la notificación (websocket, push, etc.),
+            // llama aquí a ese mismo código usando `res`.
+
+            resultados.push(
+                `${etiqueta}: ${res.accion}${res.id_lead ? ` (lead ${res.id_lead}, asesor ${res.id_asesor ?? '-'})` : ''}`,
+            );
         }
 
         return resultados;

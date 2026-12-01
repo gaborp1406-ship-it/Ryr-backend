@@ -74,7 +74,6 @@ export class WhatsappController {
             this.logger.error(`Error en webhook: ${e.message}`, e.stack),
         );
 
-
         // 3) Número de campañas masivas
         this.campanias.procesarWebhook(body).catch((e) =>
             this.logger.error(`Error en webhook campañas: ${e.message}`, e.stack),
@@ -98,8 +97,9 @@ export class WhatsappController {
     }
 
     // ───────────── CHAT DENTRO DEL LEAD (protégelos con tu guard/JWT) ─────────────
+    // El front sigue enviando el id del lead; el service lo resuelve a su cliente y a su asesor.
 
-    /** Conversación completa del lead + si la ventana de 24h está abierta */
+    /** Conversación completa del cliente del lead + si la ventana de 24h está abierta */
     @Get('leads/:idLead/mensajes')
     obtenerConversacion(
         @Param('idLead', ParseIntPipe) idLead: number,
@@ -119,7 +119,22 @@ export class WhatsappController {
         return this.whatsappService.enviarTexto(idLead, texto, usuario);
     }
 
-    /** Plantilla aprobada (para iniciar conversación o pasadas las 24h) */
+    /**
+     * Plantillas aprobadas del WABA del asesor del lead (sin los saludos).
+     * ?refrescar=1 ignora la caché.
+     */
+    @Get('leads/:idLead/plantillas')
+    listarPlantillas(
+        @Param('idLead', ParseIntPipe) idLead: number,
+        @Query('refrescar') refrescar?: string,
+    ) {
+        return this.whatsappService.listarPlantillas(idLead, refrescar === '1' || refrescar === 'true');
+    }
+
+    /**
+     * Plantilla elegida del listado.
+     * `parametros` es opcional: si no viene, el backend lo autocompleta (nombre del cliente / asesor).
+     */
     @Post('leads/:idLead/plantilla')
     enviarPlantilla(
         @Param('idLead', ParseIntPipe) idLead: number,
@@ -133,7 +148,7 @@ export class WhatsappController {
         );
     }
 
-    /** Saludo con un clic: cliente, asesor y empresa se toman del lead */
+    /** Saludo general con un clic: elige "días" o "tardes" según la hora de Lima */
     @Post('leads/:idLead/saludo')
     enviarSaludo(
         @Param('idLead', ParseIntPipe) idLead: number,

@@ -8,11 +8,18 @@ import {
   ParseIntPipe,
   Param,
   Delete,
-  Query
+  Query,
+  Res
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
 import { LeadService } from './leads.service';
+import type { Response } from 'express';
+
+
+
+
 import type { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICrearLead, IImportarLeads, IListarClientesPotenciales, IListarEtapas, IReasignarLead } from './interface/leads.interface';
+import { LeadsSemanalRyrQueryDto } from './dto.ts/leads-semanal-ryr.dto';
 @Controller('lead')
 export class LeadController {
   constructor(private readonly leadService: LeadService) { }
@@ -33,7 +40,11 @@ export class LeadController {
     return this.leadService.importarLeads(data);
   }
 
-
+  @Get('semanal-ryr')
+  @UseGuards(JwtAuthGuard)
+  leadsSemanalRyr(@Query() query: LeadsSemanalRyrQueryDto) {
+    return this.leadService.leadsSemanalRyr(query);
+  }
   @Post('asignar-reservados')
   @UseGuards(JwtAuthGuard)
   asignarLeadsReservados(
@@ -108,6 +119,26 @@ export class LeadController {
     );
   }
 
+
+
+  @Get('embudo-cliente/:idLead')
+@UseGuards(JwtAuthGuard)
+embudoCliente(@Param('idLead', ParseIntPipe) idLead: number) {
+  return this.leadService.embudoCliente(idLead);
+}
+  @Get('exportar-cierres')
+  @UseGuards(JwtAuthGuard)
+  exportarCierres(
+    @Query('fechaInicio') fechaInicio?: string,
+    @Query('fechaFin') fechaFin?: string,
+    @Query('idAsesor') idAsesor?: string
+  ) {
+    return this.leadService.exportarCierres(
+      fechaInicio,
+      fechaFin,
+      idAsesor ? parseInt(idAsesor, 10) : undefined
+    );
+  }
   @Post('listar-etapas')
   @UseGuards(JwtAuthGuard)
   listarEtapas(
@@ -115,6 +146,32 @@ export class LeadController {
   ) {
     return this.leadService.listarEtapas(data);
   }
+
+
+  @Get('exportar-clientes-potenciales')
+  @UseGuards(JwtAuthGuard)
+  async exportarClientesPotenciales(
+    @Query('fechaInicio') fechaInicio: string,
+    @Query('fechaFin') fechaFin: string,
+    @Query('idAsesor') idAsesor: string,
+    @Res() res: Response
+  ) {
+    const buffer = await this.leadService.exportarClientesPotenciales(
+      fechaInicio || undefined,
+      fechaFin || undefined,
+      idAsesor ? Number(idAsesor) : undefined
+    );
+
+    res.set({
+      'Content-Type':
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="clientes_potenciales.xlsx"',
+      'Content-Length': buffer.length,
+    });
+    res.end(buffer);
+  }
+
+
   @Get('detalle/:id_lead')
   @UseGuards(JwtAuthGuard)
   obtenerDetalleLead(
@@ -395,6 +452,9 @@ export class LeadController {
       hora: string;
       idUsuarioCreacion: number;
       lugar_plataforma: string;
+      tipo_actividad_nombre?: string | null;
+      nombre_cliente?: string | null;
+      nombre_proyecto?: string | null;
 
     },
   ) {
@@ -405,6 +465,25 @@ export class LeadController {
 
 
 
+  @Post('agendar-llamada')
+  @UseGuards(JwtAuthGuard)
+  agendarLlamada(
+    @Body() body: {
+      idAsesor: number;
+      idLead: number;
+      idTipoActividad: number;
+      titulo: string;
+      descripcion: string;
+      fecha: string;
+      hora: string;
+      idUsuarioCreacion: number;
+      lugar_plataforma: string;
+      nombre_cliente?: string | null;
+      nombre_proyecto?: string | null;
+    },
+  ) {
+    return this.leadService.agendarLlamada(body);
+  }
 
   @Post('agendar-reunion-atencion')
   @UseGuards(JwtAuthGuard)
@@ -419,7 +498,9 @@ export class LeadController {
       hora: string;
       idUsuarioCreacion: number;
       lugar_plataforma: string;
-
+      tipo_actividad_nombre?: string | null;   // 👈
+      nombre_cliente?: string | null;          // 👈
+      nombre_proyecto?: string | null;         // 👈
     },
   ) {
 
@@ -479,7 +560,13 @@ export class LeadController {
   ) {
     return this.leadService.obtenerActividadLead(body.idLead);
   }
-
+  @Post('registrar-fin-actividad')
+  @UseGuards(JwtAuthGuard)
+  registrarFinActividad(
+    @Body() body: { idActividad: number; fecha: string; hora: string },
+  ) {
+    return this.leadService.registrarFinActividad(body.idActividad, body.fecha, body.hora);
+  }
   @Post('reprogramar-actividad')
   @UseGuards(JwtAuthGuard)
   actualizarFechaHoraActividad(

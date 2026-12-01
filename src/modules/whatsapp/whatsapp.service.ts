@@ -27,7 +27,24 @@ interface MediaGuardada {
     nombre?: string | null;
 }
 
+/** Plantilla de Meta ya simplificada para el front */
+export interface PlantillaWsp {
+    nombre: string;
+    idioma: string;
+    categoria: string;
+    estado: string; // APPROVED | PENDING | REJECTED ...
+    cuerpo: string;
+    pie: string | null;
+    botones: string[];
+    num_parametros: number;
+    /** false si tiene cabecera con imagen/video/documento/variables (no soportado aún) */
+    soportada: boolean;
+}
+
 const MB = 1024 * 1024;
+
+/** Las plantillas cuyo nombre empieza así se envían con el botón "Enviar saludo" */
+const PREFIJO_SALUDO = 'saludo_asesor';
 
 /** Tipos que WhatsApp permite enviar y cómo se clasifican */
 const TIPOS_PERMITIDOS: Record<string, 'image' | 'video' | 'document'> = {
@@ -67,13 +84,20 @@ interface ContextoLead {
     id_cliente: string;
     id_asesor: string;
     telefono: string;
+    nombre_cliente: string | null;
+    nombre_asesor: string | null;
     id_numero_salida: string;
     phone_number_id: string;
+    waba_id: string | null;
 }
 
 @Injectable()
 export class WhatsappService {
     private readonly logger = new Logger(WhatsappService.name);
+
+    /** Caché de plantillas por WABA (cada asesor tiene el suyo) */
+    private cachePlantillas = new Map<string, { data: PlantillaWsp[]; expira: number }>();
+    private readonly CACHE_PLANTILLAS_MS = 60_000;
 
     constructor(
         private readonly dataSource: DataSource,
@@ -92,13 +116,21 @@ export class WhatsappService {
         return digitos;
     }
 
-    /** Obtiene lead + teléfono del cliente + número de salida del asesor */
+    /** Meta no acepta saltos de línea, tabs ni más de 3 espacios seguidos en un parámetro */
+    private limpiarParametro(valor: string): string {
+        return (valor ?? '').replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+    }
+
+    /** Obtiene lead + cliente + asesor + número de salida (y WABA) del asesor */
     private async obtenerContexto(idLead: number): Promise<ContextoLead> {
         const rows = await this.dataSource.query(
             `SELECT l.id AS id_lead, l.id_cliente, l.id_asesor, c.telefono,
-                    n.id AS id_numero_salida, n.phone_number_id
+                    c.nombres AS nombre_cliente,
+                    t.nombre_abrev AS nombre_asesor,
+                    n.id AS id_numero_salida, n.phone_number_id, n.waba_id
                FROM com_leads l
                JOIN com_clientes c ON c.id = l.id_cliente
+          LEFT JOIN per_trabajador t ON t.id = l.id_asesor
           LEFT JOIN trabajador_numero_salida n
                  ON n.id_trabajador = l.id_asesor AND n.activo = true
               WHERE l.id = $1`,
@@ -114,8 +146,13 @@ export class WhatsappService {
         return ctx;
     }
 
+    /**
+     * Guarda el mensaje anclado al CLIENTE (id_cliente).
+     * id_lead queda como referencia de qué lead lo originó (puede ser null).
+     */
     private async guardarMensaje(p: {
-        idLead: number | string;
+        idCliente: number | string;
+        idLead: number | string | null;
         idNumeroSalida: number | string | null;
         direccion: 'ENTRANTE' | 'SALIENTE';
         tipo: string;
@@ -128,16 +165,16 @@ export class WhatsappService {
     }) {
         const rows = await this.dataSource.query(
             `INSERT INTO com_lead_mensajes
-                (id_lead, id_numero_salida, direccion, tipo, contenido,
+                (id_cliente, id_lead, id_numero_salida, direccion, tipo, contenido,
                  wa_message_id, estado, error, usuario_creacion,
                  media_ruta, media_url, media_mime, media_nombre)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
              ON CONFLICT (wa_message_id) DO NOTHING
-             RETURNING id, id_lead, direccion, tipo, contenido, estado, error, fecha_creacion,
+             RETURNING id, id_cliente, id_lead, direccion, tipo, contenido, estado, error, fecha_creacion,
                        media_mime, media_nombre, media_url,
                        (media_ruta IS NOT NULL) AS tiene_archivo`,
             [
-                p.idLead, p.idNumeroSalida, p.direccion, p.tipo, p.contenido,
+                p.idCliente, p.idLead, p.idNumeroSalida, p.direccion, p.tipo, p.contenido,
                 p.waMessageId ?? null, p.estado, p.error ?? null, p.usuario ?? null,
                 p.media?.ruta ?? null, p.media?.url ?? null,
                 p.media?.mime ?? null, p.media?.nombre ?? null,
@@ -174,8 +211,190 @@ export class WhatsappService {
                     'El número del cliente no está en la lista de destinatarios permitidos (modo prueba).',
                 );
             }
+            // 131049 = Meta limitó el envío de plantillas de marketing a este cliente
+            if (err?.code === 131049) {
+                throw new BadRequestException(
+                    'Meta no entregó el mensaje para mantener el engagement del ecosistema (límite de marketing con este cliente). Intenta más tarde.',
+                );
+            }
+            // 132001 = la plantilla no existe en ese idioma / no está aprobada
+            if (err?.code === 132001) {
+                throw new BadRequestException('La plantilla no existe en ese idioma o no está aprobada en Meta.');
+            }
+            // 132000 / 132012 = parámetros no coinciden con la plantilla
+            if (err?.code === 132000 || err?.code === 132012) {
+                throw new BadRequestException('Los parámetros no coinciden con las variables de la plantilla.');
+            }
             throw new BadGatewayException(err?.message || 'No se pudo enviar el mensaje por WhatsApp');
         }
+    }
+
+    // ───────────────────────── plantillas ─────────────────────────
+
+    /** Cuenta las variables {{1}}, {{2}}... de un texto (devuelve el número más alto) */
+    private contarVariables(texto: string): number {
+        let max = 0;
+        for (const m of (texto ?? '').matchAll(/\{\{(\d+)\}\}/g)) {
+            max = Math.max(max, Number(m[1]));
+        }
+        return max;
+    }
+
+    /** Trae TODAS las plantillas de un WABA desde Meta, con caché corta por WABA */
+    private async obtenerPlantillasMeta(wabaId: string, forzar = false): Promise<PlantillaWsp[]> {
+        if (!wabaId) {
+            throw new BadRequestException('El número del asesor no tiene waba_id configurado');
+        }
+
+        const cache = this.cachePlantillas.get(wabaId);
+        if (!forzar && cache && cache.expira > Date.now()) return cache.data;
+
+        const crudas: any[] = [];
+        try {
+            let url: string | undefined = `${this.graphUrl}/${wabaId}/message_templates`;
+            let params: Record<string, any> | undefined = {
+                fields: 'name,language,status,category,components',
+                limit: 100,
+            };
+            while (url) {
+                const { data } = await axios.get(url, {
+                    headers: { Authorization: `Bearer ${process.env.WA_TOKEN}` },
+                    params,
+                    timeout: 15000,
+                });
+                crudas.push(...(data?.data ?? []));
+                url = data?.paging?.next; // la URL "next" ya trae sus propios parámetros
+                params = undefined;
+            }
+        } catch (e: any) {
+            const err = e?.response?.data?.error;
+            this.logger.error(`Error listando plantillas (WABA ${wabaId}): ${JSON.stringify(err ?? e.message)}`);
+            throw new BadGatewayException(err?.message || 'No se pudieron obtener las plantillas de WhatsApp');
+        }
+
+        const data: PlantillaWsp[] = crudas.map((t) => {
+            const comps: any[] = t.components ?? [];
+            const body = comps.find((c) => c.type === 'BODY');
+            const header = comps.find((c) => c.type === 'HEADER');
+            const footer = comps.find((c) => c.type === 'FOOTER');
+            const buttons = comps.find((c) => c.type === 'BUTTONS');
+
+            const cabeceraNoSoportada =
+                !!header && (header.format !== 'TEXT' || this.contarVariables(header.text) > 0);
+
+            return {
+                nombre: t.name,
+                idioma: t.language,
+                categoria: t.category,
+                estado: t.status,
+                cuerpo: body?.text ?? '',
+                pie: footer?.text ?? null,
+                botones: (buttons?.buttons ?? []).map((b: any) => b.text),
+                num_parametros: this.contarVariables(body?.text ?? ''),
+                soportada: !cabeceraNoSoportada,
+            };
+        });
+
+        this.cachePlantillas.set(wabaId, { data, expira: Date.now() + this.CACHE_PLANTILLAS_MS });
+        return data;
+    }
+
+    /**
+     * Plantillas que puede escoger el asesor de ESE lead (las de su WABA):
+     * aprobadas, soportadas y sin los saludos (esos van por "Enviar saludo").
+     */
+    async listarPlantillas(idLead: number, refrescar = false): Promise<PlantillaWsp[]> {
+        const ctx = await this.obtenerContexto(idLead);
+        const todas = await this.obtenerPlantillasMeta(ctx.waba_id as string, refrescar);
+        return todas
+            .filter((p) => p.estado === 'APPROVED' && p.soportada && !p.nombre.startsWith(PREFIJO_SALUDO))
+            .sort((a, b) => a.nombre.localeCompare(b.nombre));
+    }
+
+    /** Busca una plantilla en el WABA (refresca la caché una vez si no la encuentra) */
+    private async buscarPlantilla(wabaId: string, nombre: string, idioma: string): Promise<PlantillaWsp> {
+        const buscar = (lista: PlantillaWsp[]) =>
+            lista.find((p) => p.nombre === nombre && p.idioma === idioma);
+
+        let plantilla = buscar(await this.obtenerPlantillasMeta(wabaId));
+        if (!plantilla) plantilla = buscar(await this.obtenerPlantillasMeta(wabaId, true));
+
+        if (!plantilla) {
+            throw new NotFoundException(
+                `La plantilla "${nombre}" (${idioma}) no existe en el WABA de este asesor`,
+            );
+        }
+        if (plantilla.estado !== 'APPROVED') {
+            throw new BadRequestException(
+                `La plantilla "${nombre}" aún no está aprobada (estado: ${plantilla.estado})`,
+            );
+        }
+        if (!plantilla.soportada) {
+            throw new BadRequestException(
+                `La plantilla "${nombre}" tiene una cabecera que aún no se puede enviar desde el CRM`,
+            );
+        }
+        return plantilla;
+    }
+
+    /**
+     * Decide los parámetros: si el front manda la cantidad exacta se respetan;
+     * si no, se autocompletan ({{1}} = asesor en los saludos, nombre del cliente en el resto).
+     */
+    private resolverParametros(
+        plantilla: PlantillaWsp,
+        ctx: ContextoLead,
+        manuales: string[],
+    ): string[] {
+        const n = plantilla.num_parametros;
+        if (n === 0) return [];
+
+        const limpios = (manuales ?? []).map((p) => this.limpiarParametro(p)).filter(Boolean);
+        if (limpios.length === n) return limpios;
+
+        let auto: string[];
+        if (plantilla.nombre.startsWith(PREFIJO_SALUDO)) {
+            const asesor = this.limpiarParametro(ctx.nombre_asesor ?? '');
+            if (!asesor) {
+                throw new BadRequestException('El asesor del lead no tiene nombre abreviado registrado');
+            }
+            auto = [asesor];
+        } else {
+            const primerNombre = this.limpiarParametro(ctx.nombre_cliente ?? '').split(' ')[0];
+            auto = [primerNombre || 'cliente'];
+        }
+
+        if (auto.length < n) {
+            throw new BadRequestException(
+                `La plantilla "${plantilla.nombre}" necesita ${n} parámetros y no se pueden autocompletar`,
+            );
+        }
+        return auto.slice(0, n);
+    }
+
+    /** Texto que se guarda en el chat: el cuerpo ya con las variables reemplazadas + botones */
+    private renderizarPlantilla(plantilla: PlantillaWsp, parametros: string[]): string {
+        let texto = plantilla.cuerpo.replace(/\{\{(\d+)\}\}/g, (_, i) => parametros[Number(i) - 1] ?? '');
+        if (plantilla.botones.length) texto += `\n[Botones: ${plantilla.botones.join(' | ')}]`;
+        return texto;
+    }
+
+    /** Hora actual (0-23) en Lima, sin depender de la zona del servidor */
+    private horaLima(): number {
+        const h = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'America/Lima',
+            hour: 'numeric',
+            hourCycle: 'h23',
+        }).format(new Date());
+        return parseInt(h, 10);
+    }
+
+    /** 05:00–11:59 → "días"; el resto del día → "tardes" (aún no hay plantilla de noche) */
+    private seleccionarPlantillaSaludo(): string {
+        const h = this.horaLima();
+        return h >= 5 && h < 12
+            ? process.env.WA_PLANTILLA_SALUDO_DIAS || 'saludo_asesor_dias'
+            : process.env.WA_PLANTILLA_SALUDO_TARDES || 'saludo_asesor_tardes';
     }
 
     // ───────────────────────── enviar ─────────────────────────
@@ -194,6 +413,7 @@ export class WhatsappService {
         } catch (e: any) {
             // Guardamos el intento fallido para que el asesor lo vea en el chat
             await this.guardarMensaje({
+                idCliente: ctx.id_cliente,
                 idLead, idNumeroSalida: ctx.id_numero_salida, direccion: 'SALIENTE',
                 tipo: 'text', contenido: texto, estado: 'FALLIDO',
                 error: e?.message, usuario,
@@ -202,13 +422,14 @@ export class WhatsappService {
         }
 
         return this.guardarMensaje({
+            idCliente: ctx.id_cliente,
             idLead, idNumeroSalida: ctx.id_numero_salida, direccion: 'SALIENTE',
             tipo: 'text', contenido: texto, waMessageId: wamid,
             estado: 'ENVIADO', usuario,
         });
     }
 
-    /** Para iniciar conversación o escribir pasadas las 24h (plantilla aprobada en Meta) */
+    /** Envía la plantilla elegida por el asesor (los parámetros se autocompletan si no vienen) */
     async enviarPlantilla(
         idLead: number,
         nombrePlantilla: string,
@@ -218,6 +439,20 @@ export class WhatsappService {
     ) {
         if (!nombrePlantilla) throw new BadRequestException('Falta el nombre de la plantilla');
         const ctx = await this.obtenerContexto(idLead);
+        return this.enviarPlantillaConContexto(ctx, idLead, nombrePlantilla, idioma, parametros, usuario);
+    }
+
+    private async enviarPlantillaConContexto(
+        ctx: ContextoLead,
+        idLead: number,
+        nombrePlantilla: string,
+        idioma: string,
+        parametrosManuales: string[],
+        usuario?: number,
+    ) {
+        const plantilla = await this.buscarPlantilla(ctx.waba_id as string, nombrePlantilla, idioma);
+        const parametros = this.resolverParametros(plantilla, ctx, parametrosManuales);
+        const contenido = this.renderizarPlantilla(plantilla, parametros);
 
         const template: Record<string, any> = {
             name: nombrePlantilla,
@@ -230,78 +465,40 @@ export class WhatsappService {
             }];
         }
 
-        const wamid = await this.enviarAMeta(ctx.phone_number_id, {
-            to: this.normalizarTelefono(ctx.telefono),
-            type: 'template',
-            template,
-        });
+        let wamid: string;
+        try {
+            wamid = await this.enviarAMeta(ctx.phone_number_id, {
+                to: this.normalizarTelefono(ctx.telefono),
+                type: 'template',
+                template,
+            });
+        } catch (e: any) {
+            await this.guardarMensaje({
+                idCliente: ctx.id_cliente,
+                idLead, idNumeroSalida: ctx.id_numero_salida, direccion: 'SALIENTE',
+                tipo: 'template', contenido, estado: 'FALLIDO',
+                error: e?.message, usuario,
+            });
+            throw e;
+        }
 
-        const resumen = `[Plantilla: ${nombrePlantilla}]${parametros.length ? ' ' + parametros.join(' | ') : ''}`;
         return this.guardarMensaje({
+            idCliente: ctx.id_cliente,
             idLead, idNumeroSalida: ctx.id_numero_salida, direccion: 'SALIENTE',
-            tipo: 'template', contenido: resumen, waMessageId: wamid,
+            tipo: 'template', contenido, waMessageId: wamid,
             estado: 'ENVIADO', usuario,
         });
     }
 
     /**
-     * Envía la plantilla de saludo con datos del lead:
-     * {{1}} cliente · {{2}} asesor · {{3}} empresa (según el proyecto del lead)
+     * Saludo general: el backend decide si va "días" o "tardes" según la hora de Lima
+     * y completa el nombre abreviado del asesor del lead.
      */
     async enviarSaludo(idLead: number, usuario?: number) {
-        const rows = await this.dataSource.query(
-            `SELECT c.nombres        AS cliente_nombres,
-                    t.nombre         AS asesor_nombre,
-                    t.apellido       AS asesor_apellido,
-                    e.nombre_abrev   AS empresa_abrev,
-                    e.razon_social   AS empresa_razon_social
-               FROM com_leads l
-               JOIN com_clientes c ON c.id = l.id_cliente
-          LEFT JOIN per_trabajador t ON t.id = l.id_asesor
-          LEFT JOIN LATERAL (
-                    SELECT ge.nombre_abrev, ge.razon_social
-                      FROM gen_empresa_proyecto gep
-                      JOIN gen_empresa ge ON ge.id = gep.idempresa
-                     WHERE gep.idproyecto = l.id_proyecto
-                       AND gep.estado = 1
-                       AND ge.estado = 1
-                  ORDER BY gep.id
-                     LIMIT 1
-                  ) e ON true
-              WHERE l.id = $1`,
-            [idLead],
-        );
-        const r = rows[0];
-        if (!r) throw new NotFoundException('Lead no encontrado');
-
-        // Meta rechaza parámetros con saltos de línea, tabs o 4+ espacios seguidos
-        const limpiar = (s?: string | null) =>
-            (s ?? '').replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
-        const primera = (s?: string | null) => limpiar(s).split(' ')[0] || '';
-
-        // Variables del saludo: {{1}} cliente · {{2}} asesor · {{3}} empresa
-        const cliente = primera(r.cliente_nombres) || 'cliente';
-        const asesor = limpiar(`${primera(r.asesor_nombre)} ${primera(r.asesor_apellido)}`);
-        const empresa = limpiar(
-            r.empresa_abrev || r.empresa_razon_social || process.env.WA_EMPRESA_DEFAULT,
-        );
-
-        if (!asesor) {
-            throw new BadRequestException('El asesor del lead no tiene nombre registrado');
-        }
-        if (!empresa) {
-            throw new BadRequestException(
-                'No se encontró la empresa del lead (revisa su id_proyecto y la tabla gen_empresa_proyecto)',
-            );
-        }
-
-        return this.enviarPlantilla(
-            idLead,
-            process.env.WA_PLANTILLA_SALUDO || 'saludo_asesor_solicitud',
-            process.env.WA_PLANTILLA_IDIOMA || 'es',
-            [cliente, asesor, empresa],
-            usuario,
-        );
+        const ctx = await this.obtenerContexto(idLead);
+        const nombrePlantilla = this.seleccionarPlantillaSaludo();
+        const idioma = process.env.WA_PLANTILLA_IDIOMA || 'es';
+        return this.enviarPlantillaConContexto(ctx, idLead, nombrePlantilla, idioma, [], usuario);
     }
 
     // ───────────────────── archivos (imagen / video / PDF) ─────────────────────
@@ -340,6 +537,7 @@ export class WhatsappService {
             });
         } catch (e: any) {
             await this.guardarMensaje({
+                idCliente: ctx.id_cliente,
                 idLead, idNumeroSalida: ctx.id_numero_salida, direccion: 'SALIENTE',
                 tipo, contenido: texto, estado: 'FALLIDO', error: e?.message, usuario, media,
             });
@@ -347,6 +545,7 @@ export class WhatsappService {
         }
 
         return this.guardarMensaje({
+            idCliente: ctx.id_cliente,
             idLead, idNumeroSalida: ctx.id_numero_salida, direccion: 'SALIENTE',
             tipo, contenido: texto, waMessageId: wamid, estado: 'ENVIADO', usuario, media,
         });
@@ -423,8 +622,12 @@ export class WhatsappService {
         };
     }
 
-    // ───────────────────── conversación del lead ─────────────────────
+    // ───────────────────── conversación del CLIENTE ─────────────────────
 
+    /**
+     * El front sigue enviando el id del lead; aquí se resuelve a su cliente,
+     * por lo que se ve la conversación completa del cliente (todos sus leads).
+     */
     async obtenerConversacion(idLead: number, limite = 200) {
         const mensajes = await this.dataSource.query(
             `SELECT * FROM (
@@ -432,20 +635,28 @@ export class WhatsappService {
                        media_mime, media_nombre, media_url,
                        (media_ruta IS NOT NULL) AS tiene_archivo
                   FROM com_lead_mensajes
-                 WHERE id_lead = $1
+                 WHERE id_cliente = (SELECT id_cliente FROM com_leads WHERE id = $1)
               ORDER BY fecha_creacion DESC, id DESC
                  LIMIT $2
              ) t ORDER BY fecha_creacion ASC, id ASC`,
             [idLead, limite],
         );
 
-        // ¿Se puede escribir texto libre? (cliente escribió en las últimas 24h)
+        // ¿Se puede escribir texto libre? WhatsApp cuenta la ventana de 24 h
+        // por NÚMERO de negocio: solo cuenta lo que el cliente escribió
+        // al número de salida del asesor de este lead.
         const ventana = await this.dataSource.query(
             `SELECT COALESCE(
-                MAX(fecha_creacion) > timezone('America/Lima', now()) - interval '24 hours',
+                MAX(m.fecha_creacion) > timezone('America/Lima', now()) - interval '24 hours',
                 false) AS abierta
-               FROM com_lead_mensajes
-              WHERE id_lead = $1 AND direccion = 'ENTRANTE'`,
+               FROM com_leads l
+               JOIN trabajador_numero_salida n
+                 ON n.id_trabajador = l.id_asesor AND n.activo = true
+          LEFT JOIN com_lead_mensajes m
+                 ON m.id_cliente = l.id_cliente
+                AND m.direccion = 'ENTRANTE'
+                AND m.id_numero_salida = n.id
+              WHERE l.id = $1`,
             [idLead],
         );
 
@@ -532,7 +743,7 @@ export class WhatsappService {
         }
 
         // 2) Buscar (o crear) el lead de ese cliente con ese asesor
-        const idLead = await this.buscarOCrearLead(numero.id_trabajador, msg.from, nombrePerfil);
+        const { idLead, idCliente } = await this.buscarOCrearLead(numero.id_trabajador, msg.from, nombrePerfil);
 
         // 3) Guardar el mensaje (si trae archivo, se descarga de Meta y se guarda en el servidor)
         const { tipo, contenido } = this.extraerContenido(msg);
@@ -554,6 +765,7 @@ export class WhatsappService {
         }
 
         await this.guardarMensaje({
+            idCliente,
             idLead,
             idNumeroSalida: numero.id,
             direccion: 'ENTRANTE',
@@ -565,12 +777,16 @@ export class WhatsappService {
         });
     }
 
-    private async buscarOCrearLead(idAsesor: number | string, telefonoWa: string, nombrePerfil?: string): Promise<string> {
+    private async buscarOCrearLead(
+        idAsesor: number | string,
+        telefonoWa: string,
+        nombrePerfil?: string,
+    ): Promise<{ idLead: string; idCliente: string }> {
         const ultimos9 = this.normalizarTelefono(telefonoWa).slice(-9);
 
         // Lead activo existente de ese cliente con ese asesor
         const leads = await this.dataSource.query(
-            `SELECT l.id
+            `SELECT l.id, l.id_cliente
                FROM com_leads l
                JOIN com_clientes c ON c.id = l.id_cliente
               WHERE l.id_asesor = $1
@@ -580,7 +796,7 @@ export class WhatsappService {
               LIMIT 1`,
             [idAsesor, ultimos9],
         );
-        if (leads[0]) return leads[0].id;
+        if (leads[0]) return { idLead: leads[0].id, idCliente: leads[0].id_cliente };
 
         // Cliente existente (sin lead con este asesor) o nuevo
         const clientes = await this.dataSource.query(
@@ -602,7 +818,7 @@ export class WhatsappService {
             `INSERT INTO com_leads (id_cliente, id_asesor) VALUES ($1, $2) RETURNING id`,
             [idCliente, idAsesor],
         );
-        return nuevoLead[0].id;
+        return { idLead: nuevoLead[0].id, idCliente };
     }
 
     /**
@@ -623,7 +839,7 @@ export class WhatsappService {
 
         const ultimos9 = this.normalizarTelefono(echo.to).slice(-9);
         const leads = await this.dataSource.query(
-            `SELECT l.id
+            `SELECT l.id, l.id_cliente
                FROM com_leads l
                JOIN com_clientes c ON c.id = l.id_cliente
               WHERE l.id_asesor = $1
@@ -640,6 +856,7 @@ export class WhatsappService {
 
         const { tipo, contenido } = this.extraerContenido(echo);
         await this.guardarMensaje({
+            idCliente: leads[0].id_cliente,
             idLead: leads[0].id,
             idNumeroSalida: numero.id,
             direccion: 'SALIENTE',

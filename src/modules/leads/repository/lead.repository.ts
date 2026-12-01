@@ -1,6 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Query } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { IActualizarLeadDniProyecto, IAsignarLeadsReservados, IClientePotencial, ICrearLead, IEtapa, IImportarLeads, IImportarLeadsResultado, ILeadCreado, ILeadDiario, ILeadReservadoResultado, IListarClientesPotenciales, IListarEtapas, IReasignarLead, IReasignarLeadResultado } from '../interface/leads.interface';
+import { LeadsSemanalRyrQueryDto } from '../dto.ts/leads-semanal-ryr.dto';
+import { ILeadsSemanalFila } from '../interface/leads-semanal-ryr.interface';
 @Injectable()
 export class LeadRepository {
   constructor(private dataSource: DataSource) { }
@@ -62,6 +64,31 @@ export class LeadRepository {
     );
   }
 
+
+  async leads_semanal_ryr(
+    data: LeadsSemanalRyrQueryDto,
+  ): Promise<ILeadsSemanalFila[]> {
+    return await this.dataSource.query(
+      `
+      SELECT *
+      FROM public.fn_leads_semanal_ryr(
+        $1::date,
+        $2::date,
+        $3::int,
+        $4::jsonb
+      )
+    `,
+      [
+        data.fecha_inicio,
+        data.fecha_fin,
+        data.id_asesor ?? null,
+        data.ids_proyecto?.length
+          ? data.ids_proyecto
+          : null,
+
+      ],
+    );
+  }
   async importar_leads(
     data: IImportarLeads,
   ): Promise<IImportarLeadsResultado[]> {
@@ -158,13 +185,62 @@ export class LeadRepository {
 
     return result;
   }
+
+async embudoCliente(idLead: number) {
+  const rows = await this.dataSource.query(
+    `SELECT public.com_embudo_cliente($1) AS data`,
+    [idLead]
+  );
+  return rows[0]?.data ?? null;
+}
+  async exportarCierres(
+    fechaInicio?: string,
+    fechaFin?: string,
+    idAsesor?: number
+  ) {
+    const result = await this.dataSource.query(
+      `
+      SELECT *
+      FROM public.com_exportar_cierres(
+        $1::date,
+        $2::date,
+        $3::integer
+      )
+    `,
+      [
+        fechaInicio ?? null,
+        fechaFin ?? null,
+        idAsesor ?? null
+      ]
+    );
+
+    return result;
+  }
+
+  async exportarClientesPotenciales(
+    fechaInicio?: string,
+    fechaFin?: string,
+    idAsesor?: number
+  ) {
+    const result = await this.dataSource.query(
+      `
+    SELECT *
+    FROM public.com_exportar_clientes_potenciales($1::date, $2::date, $3::integer)
+    `,
+      [fechaInicio ?? null, fechaFin ?? null, idAsesor ?? null]
+    );
+
+    return result;
+  }
+
+
   async listar_clientes_potenciales(data: IListarClientesPotenciales) {
 
     const result: IClientePotencial[] =
       await this.dataSource.query(
         `
       SELECT *
-      FROM com_listar_clientes_potenciales(
+      FROM com_listar_clientes_potenciales_v2(
         $1,
         $2,
         $3,
@@ -533,6 +609,35 @@ export class LeadRepository {
   }
 
 
+  async agendarLlamada(data: {
+    idAsesor: number;
+    idLead: number;
+    idTipoActividad: number;
+    titulo: string;
+    descripcion: string;
+    fecha: string;
+    hora: string;
+    idUsuarioCreacion: number;
+    lugar_plataforma: string;
+  }) {
+    const result = await this.dataSource.query(
+      `SELECT * FROM fn_agendar_llamada($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        data.idAsesor,
+        data.idLead,
+        data.idTipoActividad,
+        data.titulo,
+        data.descripcion,
+        data.fecha,
+        data.hora,
+        data.idUsuarioCreacion,
+        data.lugar_plataforma,
+      ],
+    );
+
+    return result[0] ?? null;
+  }
+
   async agendarReunionAtencion(
     data: {
       idAsesor: number;
@@ -623,19 +728,20 @@ export class LeadRepository {
       [idLead],
     );
   }
-
-  async actualizarFechaHoraActividad(
-    idActividad: number,
-    fecha: string,
-    hora: string,
-  ) {
+  async registrarFinActividad(idActividad: number, fecha: string, hora: string): Promise<boolean> {
+    const result = await this.dataSource.query(
+      `SELECT fn_registrar_fin_actividad($1, $2, $3) AS ok`,
+      [idActividad, fecha, hora],
+    );
+    return result[0]?.ok ?? false;
+  }
+  async actualizarFechaHoraActividad(idActividad: number, fecha: string, hora: string) {
     return await this.dataSource.query(
-      `
-      SELECT fn_reprogramar_actividad($1, $2, $3)
-    `,
+      `SELECT fn_reprogramar_actividad($1, $2, $3)`,
       [idActividad, fecha, hora],
     );
   }
+
   async finalizarEtapaContactoAgendarReunion(data: {
     id_lead: number;
   }) {

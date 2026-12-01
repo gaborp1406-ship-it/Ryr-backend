@@ -18,9 +18,12 @@ import { LuneModule } from './modules/lune/lune.module';
 import { BotModule } from './modules/chatbot/bot.module';
 import { AnalistadatosModule } from './modules/analistadatos/analistadatos.module';
 import { CampaniaMasivaModule } from './modules/campaniamasiva/campaniamasiva.module';
+import { RecordatoriosModule } from './modules/recordatorios/recordatorios.module';
+import { ScheduleModule } from '@nestjs/schedule';
 
 @Module({
   imports: [
+     ScheduleModule.forRoot(),  
     ConfigModule.forRoot({
       isGlobal: true,
     }),
@@ -71,7 +74,8 @@ import { CampaniaMasivaModule } from './modules/campaniamasiva/campaniamasiva.mo
     LuneModule,
     BotModule,
     AnalistadatosModule,
-    CampaniaMasivaModule
+    CampaniaMasivaModule,
+    RecordatoriosModule
   ],
   controllers: [AppController],
   providers: [AppService],
