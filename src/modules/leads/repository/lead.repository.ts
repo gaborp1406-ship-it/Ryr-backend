@@ -251,21 +251,29 @@ async embudoCliente(idLead: number) {
     return result;
   }
 
-  async exportarClientesPotenciales(
-    fechaInicio?: string,
-    fechaFin?: string,
-    idAsesor?: number
-  ) {
-    const result = await this.dataSource.query(
-      `
+async exportarClientesPotenciales(
+  fechaInicio?: string,
+  fechaFin?: string,
+  idAsesor?: number,
+  etapas?: number[]
+) {
+  const result = await this.dataSource.query(
+    `
     SELECT *
-    FROM public.com_exportar_clientes_potenciales($1::date, $2::date, $3::integer)
+    FROM public.com_exportar_clientes_potenciales(
+      $1::date, $2::date, $3::integer, $4::integer[]
+    )
     `,
-      [fechaInicio ?? null, fechaFin ?? null, idAsesor ?? null]
-    );
+    [
+      fechaInicio ?? null,
+      fechaFin ?? null,
+      idAsesor ?? null,
+      etapas && etapas.length ? etapas : null,
+    ]
+  );
 
-    return result;
-  }
+  return result;
+}
 
 
   async listar_clientes_potenciales(data: IListarClientesPotenciales) {

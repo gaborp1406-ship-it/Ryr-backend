@@ -185,28 +185,34 @@ guardarInteresProyectos(@Body() dto: GuardarInteresProyectosDto) {
 
 
   @Get('exportar-clientes-potenciales')
-  @UseGuards(JwtAuthGuard)
-  async exportarClientesPotenciales(
-    @Query('fechaInicio') fechaInicio: string,
-    @Query('fechaFin') fechaFin: string,
-    @Query('idAsesor') idAsesor: string,
-    @Res() res: Response
-  ) {
-    const buffer = await this.leadService.exportarClientesPotenciales(
-      fechaInicio || undefined,
-      fechaFin || undefined,
-      idAsesor ? Number(idAsesor) : undefined
-    );
+@UseGuards(JwtAuthGuard)
+async exportarClientesPotenciales(
+  @Query('fechaInicio') fechaInicio: string,
+  @Query('fechaFin') fechaFin: string,
+  @Query('idAsesor') idAsesor: string,
+  @Query('etapas') etapas: string | string[],
+  @Res() res: Response
+) {
+  // Acepta "1,2,4,5,6" o ?etapas=1&etapas=2
+  const etapasArr = (Array.isArray(etapas) ? etapas : (etapas ?? '').split(','))
+    .map((e) => Number(e.trim()))
+    .filter((n) => Number.isInteger(n));
 
-    res.set({
-      'Content-Type':
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'Content-Disposition': 'attachment; filename="clientes_potenciales.xlsx"',
-      'Content-Length': buffer.length,
-    });
-    res.end(buffer);
-  }
+  const buffer = await this.leadService.exportarClientesPotenciales(
+    fechaInicio || undefined,
+    fechaFin || undefined,
+    idAsesor ? Number(idAsesor) : undefined,
+    etapasArr.length ? etapasArr : undefined
+  );
 
+  res.set({
+    'Content-Type':
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'Content-Disposition': 'attachment; filename="clientes_potenciales.xlsx"',
+    'Content-Length': buffer.length,
+  });
+  res.end(buffer);
+}
 
   @Get('detalle/:id_lead')
   @UseGuards(JwtAuthGuard)

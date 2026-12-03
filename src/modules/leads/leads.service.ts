@@ -751,17 +751,19 @@ export class LeadService {
     }
   }
 
-  async exportarClientesPotenciales(
-    fechaInicio?: string,
-    fechaFin?: string,
-    idAsesor?: number
-  ): Promise<Buffer> {
-    try {
-      const rows = await this.leadRepository.exportarClientesPotenciales(
-        fechaInicio,
-        fechaFin,
-        idAsesor
-      );
+async exportarClientesPotenciales(
+  fechaInicio?: string,
+  fechaFin?: string,
+  idAsesor?: number,
+  etapas?: number[]
+): Promise<Buffer> {
+  try {
+    const rows = await this.leadRepository.exportarClientesPotenciales(
+      fechaInicio,
+      fechaFin,
+      idAsesor,
+      etapas
+    );
 
       // Máximos para columnas dinámicas (mínimos = los de la plantilla)
       const maxReg = Math.max(3, ...rows.map((r) => (r.registros ?? []).length));
