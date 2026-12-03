@@ -8,6 +8,55 @@ export interface ILeadDiario {
   fuente: string;
 }
 
+
+export interface IGuardarDatosCierre {
+  id_etapa_cierre: number;
+  moneda: TMoneda; // moneda de toda la venta (depto, separación y estacionamiento)
+  id_proyecto: number;
+  numero_departamento: string;
+  fecha_cierre: string; // YYYY-MM-DD
+  monto_departamento: number;
+  separacion_pagada?: number | null;
+  observaciones?: string | null;
+  incluye_estacionamiento: boolean;
+  numero_estacionamiento?: string | null;
+  monto_estacionamiento?: number | null;
+}
+
+
+export type TMoneda = 'USD' | 'PEN';
+
+export type TTipoVenta = 'venta_normal' | 'venta_cruzada';
+
+export interface IReporteCierres {
+  fecha_inicio?: string | null;
+  fecha_fin?: string | null;
+  id_agente?: number | null;
+  tipo_venta?: TTipoVenta | null; // venta_normal = todos menos 8 y 9 | venta_cruzada = solo 8 y 9
+  limit?: number | null;
+  offset?: number | null;
+}
+export interface ICierreFila {
+  id_lead: number;
+  id_etapa_cierre: number;
+  nombre_cliente: string;
+  id_proyecto: number;
+  nombre_proyecto: string;
+  numero_departamento: string | null;
+  incluye_estacionamiento: boolean;
+  numero_estacionamiento: string | null;
+  nombre_fuente: string;
+  id_asesor: number;
+  nombre_asesor: string;
+  fecha_cierre: string; // YYYY-MM-DD
+  moneda: TMoneda | null;
+  monto_departamento: number | null;
+  monto_estacionamiento: number;
+  monto_total: number;
+  tiene_datos: boolean;
+}
+
+
 export interface ICrearLead {
   id_asesor: number;
   id_proyecto: number;
@@ -34,14 +83,21 @@ export interface ILeadCreado {
 }
 
 export interface IListarClientesPotenciales {
-  busqueda?: string;
-  fecha_inicio?: string;
-  fecha_fin?: string;
-  id_asesor?: number;
-  id_fuente?: number;
-  id_proyecto?: number;
-  id_fase?: number;
-  id_etapa?: number;
+  busqueda?: string | null;
+  fecha_inicio?: string | null;
+  fecha_fin?: string | null;
+  id_asesor?: number | null;
+  id_fuente?: number | null;
+  id_proyecto?: number | null;
+  id_fase?: number | null;
+  id_etapa?: number | null;
+  limit?: number | null;   // 👈 nuevo
+  offset?: number | null;  // 👈 nuevo
+}
+
+// Fila que devuelve la función SQL (ahora incluye el total)
+export interface IClientePotencialRow extends IClientePotencial {
+  total_registros: string | number; // bigint llega como string desde node-postgres
 }
 
 

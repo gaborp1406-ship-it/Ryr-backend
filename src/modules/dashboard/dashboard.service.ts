@@ -300,6 +300,30 @@ export class DashboardService {
     }
   }
 
+
+    async listarProyectosCierrePorAsesor(
+    idAsesor: number,
+    fechaInicio: string | null,
+    fechaFin: string | null,
+  ) {
+    try {
+      return await this.dashboardRepository
+        .fn_dashboard_proyectos_cierre_por_asesor(
+          idAsesor,
+          fechaInicio,
+          fechaFin,
+        );
+    } catch (error) {
+      console.error(
+        'Error al listar proyectos de cierre por asesor:',
+        error,
+      );
+
+      throw new InternalServerErrorException(
+        'Error al listar proyectos de cierre por asesor',
+      );
+    }
+  }
   // =========================================================
   // 5. CIERRES POR ASESOR
   // =========================================================

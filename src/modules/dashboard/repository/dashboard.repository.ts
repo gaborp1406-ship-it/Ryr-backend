@@ -252,6 +252,22 @@ export class DashboardRepository {
     return result;
   }
 
+
+    async fn_dashboard_proyectos_cierre_por_asesor(
+    idAsesor: number,
+    fechaInicio: string | null,
+    fechaFin: string | null,
+  ) {
+    const result = await this.dataSource.query(
+      `
+        SELECT *
+        FROM fn_dashboard_proyectos_cierre_por_asesor($1, $2, $3)
+      `,
+      [idAsesor, fechaInicio, fechaFin],
+    );
+
+    return result;
+  }
   // =========================================================
   // 5. CIERRES POR ASESOR
   // =========================================================

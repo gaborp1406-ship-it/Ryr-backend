@@ -1,6 +1,6 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { LeadRepository } from './repository/lead.repository';
-import { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICrearLead, IImportarLeads, IListarClientesPotenciales, IListarEtapas, IReasignarLead } from './interface/leads.interface';
+import { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICierreFila, IClientePotencial, ICrearLead, IGuardarDatosCierre, IImportarLeads, IListarClientesPotenciales, IListarEtapas, IReasignarLead, IReporteCierres, TMoneda } from './interface/leads.interface';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { NotificacionesGateway } from '../notificaciones/notificaciones.gateway';
 import { NotificacionesService } from '../notificaciones/notificaciones.service';
@@ -9,6 +9,8 @@ import { RecordatoriosService } from '../recordatorios/recordatorios.service';
 import * as ExcelJS from 'exceljs';
 import { ILeadsSemana, ILeadsSemanalFila } from './interface/leads-semanal-ryr.interface';
 import { LeadsSemanalRyrQueryDto } from './dto.ts/leads-semanal-ryr.dto';
+import { CambiarProyectoPrincipalDto } from './dto.ts/CambiarProyectoPrincipalDto';
+import { GuardarInteresProyectosDto } from './dto.ts/InteresProyectoDto';
 
 @Injectable()
 export class LeadService {
@@ -275,6 +277,19 @@ export class LeadService {
     return resultados;
   }
 
+
+  async guardarInteresProyectos(dto: GuardarInteresProyectosDto) {
+  try {
+    const res = await this.leadRepository.fn_guardar_interes_proyectos_lead(dto);
+    if (res.accion !== 'GUARDADO') throw new BadRequestException(res.mensaje);
+    return res;
+  } catch (error) {
+    if (error instanceof BadRequestException) throw error;
+    console.error('Error al guardar el interés por proyecto:', error);
+    throw new InternalServerErrorException('Error al guardar el interés por proyecto');
+  }
+}
+
   async leadsSemanalRyr(
     data: LeadsSemanalRyrQueryDto,
   ): Promise<ILeadsSemana[]> {
@@ -381,13 +396,70 @@ export class LeadService {
 
 
 
+  async listarProyectosLead(idLead: number) {
+    try {
+      return await this.leadRepository.fn_listar_proyectos_lead(idLead);
+    } catch (error) {
+      console.error('Error al listar proyectos del lead:', error);
+      throw new InternalServerErrorException('Error al listar proyectos del lead');
+    }
+  }
 
+  async cambiarProyectoPrincipal(dto: CambiarProyectoPrincipalDto) {
+    try {
+      const res = await this.leadRepository.fn_cambiar_proyecto_principal_lead_v2(
+        dto.id_lead,
+        dto.id_proyecto,
+        dto.usuario_modificacion,
+      );
+
+      if (
+        res.accion === 'PROYECTO_NO_PERTENECE' ||
+        res.accion === 'LEAD_NO_ENCONTRADO'
+      ) {
+        throw new BadRequestException(res.mensaje);
+      }
+
+      return res;
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      console.error('Error al cambiar el proyecto principal:', error);
+      throw new InternalServerErrorException('Error al cambiar el proyecto principal');
+    }
+  }
 
   async listarClientesPotenciales(data: IListarClientesPotenciales) {
 
     try {
 
-      return await this.leadRepository.listar_clientes_potenciales(data);
+      // Normalizamos paginación (tope de 200 por seguridad)
+      const limit =
+        data.limit && data.limit > 0 ? Math.min(Number(data.limit), 200) : null;
+      const offset = data.offset && data.offset > 0 ? Number(data.offset) : 0;
+
+      const filas = await this.leadRepository.listar_clientes_potenciales({
+        ...data,
+        limit,
+        offset,
+      });
+
+      // total_registros viene repetido en cada fila; lo sacamos de la primera
+      const total = filas.length ? Number(filas[0].total_registros) : 0;
+
+      // Quitamos total_registros de cada item para no ensuciar la respuesta
+      const items: IClientePotencial[] = filas.map(
+        ({ total_registros, ...resto }) => resto as IClientePotencial,
+      );
+
+      return {
+        items,
+        paginacion: {
+          total,
+          limit,
+          offset,
+          tiene_mas: limit ? offset + items.length < total : false,
+        },
+      };
 
     } catch (error) {
 
@@ -397,7 +469,6 @@ export class LeadService {
     }
 
   }
-
 
   async editarMensajeLeadEtapaContacto(
     id: number,
@@ -431,6 +502,165 @@ export class LeadService {
       console.log(error);
       throw error;
 
+    }
+
+  }
+
+
+  async reporteCierres(data: IReporteCierres) {
+
+    try {
+
+      // Normalizamos paginación
+      const limit =
+        data.limit && data.limit > 0 ? Math.min(Number(data.limit), 500) : null;
+      const offset = data.offset && data.offset > 0 ? Number(data.offset) : 0;
+
+      // Por si node-postgres entrega la fecha como Date
+      const aFechaISO = (v: unknown): string => {
+        if (v instanceof Date) {
+          const y = v.getFullYear();
+          const m = String(v.getMonth() + 1).padStart(2, '0');
+          const d = String(v.getDate()).padStart(2, '0');
+          return `${y}-${m}-${d}`;
+        }
+        return String(v ?? '').slice(0, 10);
+      };
+
+      const normalizar = (lista: ICierreFila[]): ICierreFila[] =>
+        lista.map((f) => ({ ...f, fecha_cierre: aFechaISO(f.fecha_cierre) }));
+
+      // 1) Todos los cierres filtrados (para métricas y total)
+      // 2) Solo la página del detalle (si piden paginación)
+      const [todasRaw, paginaRaw] = await Promise.all([
+        this.leadRepository.reporte_cierres({ ...data, limit: null, offset: 0 }),
+        limit
+          ? this.leadRepository.reporte_cierres({ ...data, limit, offset })
+          : Promise.resolve(null),
+      ]);
+
+      const filas = normalizar(todasRaw);
+      const detalle = paginaRaw ? normalizar(paginaRaw) : filas;
+
+      // Solo los cierres con datos registrados cuentan para las métricas
+      const validas = filas.filter((f) => f.tiene_datos && f.moneda);
+
+      const agrupar = (
+        lista: ICierreFila[],
+        clave: 'nombre_asesor' | 'nombre_proyecto',
+      ) => {
+        const mapa = new Map<string, number>();
+        for (const f of lista) {
+          mapa.set(f[clave], (mapa.get(f[clave]) ?? 0) + f.monto_total);
+        }
+        return [...mapa.entries()]
+          .map(([nombre, monto]) => ({ nombre, monto }))
+          .sort((a, b) => b.monto - a.monto);
+      };
+
+      const porMoneda = (moneda: TMoneda) => {
+        const lista = validas.filter((f) => f.moneda === moneda);
+        const total = lista.reduce((acc, f) => acc + f.monto_total, 0);
+
+        return {
+          cierres: lista.length,
+          total,
+          ticket_promedio: lista.length ? total / lista.length : 0,
+          por_asesor: agrupar(lista, 'nombre_asesor'),
+          por_proyecto: agrupar(lista, 'nombre_proyecto'),
+        };
+      };
+
+      return {
+        resumen: {
+          cierres: validas.length,
+          con_estacionamiento: validas.filter((f) => f.incluye_estacionamiento).length,
+          pendientes_datos: filas.length - validas.length, // cierres sin datos
+        },
+        por_moneda: {
+          USD: porMoneda('USD'),
+          PEN: porMoneda('PEN'),
+        },
+        paginacion: {
+          total: filas.length,
+          limit,
+          offset,
+          tiene_mas: limit ? offset + detalle.length < filas.length : false,
+        },
+        detalle,
+      };
+
+    } catch (error) {
+
+      console.log(error);
+      throw error;
+
+    }
+
+  }
+
+  async guardarDatosCierre(data: IGuardarDatosCierre) {
+
+    try {
+
+      this.validarDatosCierre(data);
+
+      return await this.leadRepository.guardar_datos_cierre(data);
+
+    } catch (error) {
+
+      console.log(error);
+      throw error;
+
+    }
+
+  }
+
+  async obtenerDatosCierre(id_etapa_cierre: number) {
+
+    try {
+
+      return await this.leadRepository.obtener_datos_cierre(id_etapa_cierre);
+
+    } catch (error) {
+
+      console.log(error);
+      throw error;
+
+    }
+
+  }
+
+  private validarDatosCierre(d: IGuardarDatosCierre) {
+
+    if (!d.id_etapa_cierre) {
+      throw new BadRequestException('Falta la etapa de cierre.');
+    }
+    if (d.moneda !== 'USD' && d.moneda !== 'PEN') {
+      throw new BadRequestException('La moneda debe ser USD (dólares) o PEN (soles).');
+    }
+    if (!d.id_proyecto) {
+      throw new BadRequestException('El proyecto es obligatorio.');
+    }
+    if (!d.numero_departamento?.trim()) {
+      throw new BadRequestException('El número de departamento es obligatorio.');
+    }
+    if (!d.fecha_cierre || isNaN(Date.parse(d.fecha_cierre))) {
+      throw new BadRequestException('La fecha de cierre es obligatoria o no es válida.');
+    }
+    if (!(Number(d.monto_departamento) > 0)) {
+      throw new BadRequestException('El monto del departamento debe ser mayor a 0.');
+    }
+    if (d.separacion_pagada != null && Number(d.separacion_pagada) < 0) {
+      throw new BadRequestException('La separación pagada no puede ser negativa.');
+    }
+    if (d.incluye_estacionamiento) {
+      if (!d.numero_estacionamiento?.trim()) {
+        throw new BadRequestException('El número de estacionamiento es obligatorio.');
+      }
+      if (d.monto_estacionamiento == null || Number(d.monto_estacionamiento) < 0) {
+        throw new BadRequestException('El monto del estacionamiento es obligatorio.');
+      }
     }
 
   }

@@ -435,6 +435,35 @@ export class DashboardController {
     );
   }
 
+    @Get('proyectos-cierre-por-asesor')
+  @UseGuards(JwtAuthGuard)
+  listarProyectosCierrePorAsesor(
+    @Query('id_asesor') idAsesor: string,
+    @Query('fecha_inicio') fechaInicio?: string,
+    @Query('fecha_fin') fechaFin?: string,
+  ) {
+    const {
+      fechaInicio: pFechaInicio,
+      fechaFin: pFechaFin,
+    } = this.obtenerRangoFechas(
+      fechaInicio,
+      fechaFin,
+    );
+
+    const pIdAsesor = this.validarIdAsesor(idAsesor);
+
+    // Aquí el asesor es obligatorio
+    if (pIdAsesor === null) {
+      throw new BadRequestException('El id_asesor es obligatorio');
+    }
+
+    return this.dashboardService.listarProyectosCierrePorAsesor(
+      pIdAsesor,
+      pFechaInicio,
+      pFechaFin,
+    );
+  }
+
   // =========================================================
   // 5. CIERRES POR ASESOR
   // =========================================================

@@ -1,8 +1,9 @@
 import { Injectable, Query } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { IActualizarLeadDniProyecto, IAsignarLeadsReservados, IClientePotencial, ICrearLead, IEtapa, IImportarLeads, IImportarLeadsResultado, ILeadCreado, ILeadDiario, ILeadReservadoResultado, IListarClientesPotenciales, IListarEtapas, IReasignarLead, IReasignarLeadResultado } from '../interface/leads.interface';
+import { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICierreFila, IClientePotencial, IClientePotencialRow, ICrearLead, IEtapa, IGuardarDatosCierre, IImportarLeads, IImportarLeadsResultado, ILeadCreado, ILeadDiario, ILeadReservadoResultado, IListarClientesPotenciales, IListarEtapas, IReasignarLead, IReasignarLeadResultado, IReporteCierres } from '../interface/leads.interface';
 import { LeadsSemanalRyrQueryDto } from '../dto.ts/leads-semanal-ryr.dto';
 import { ILeadsSemanalFila } from '../interface/leads-semanal-ryr.interface';
+import { GuardarInteresProyectosDto } from '../dto.ts/InteresProyectoDto';
 @Injectable()
 export class LeadRepository {
   constructor(private dataSource: DataSource) { }
@@ -20,7 +21,7 @@ export class LeadRepository {
     const result: ILeadCreado[] = await this.dataSource.query(
       `
       SELECT *
-      FROM fn_crear_lead_v6(
+      FROM fn_crear_lead_v8(
         $1,
         $2,
         $3,
@@ -65,6 +66,26 @@ export class LeadRepository {
   }
 
 
+
+    async fn_listar_proyectos_lead(idLead: number) {
+    return this.dataSource.query(
+      `SELECT * FROM fn_listar_proyectos_lead($1)`,
+      [idLead],
+    );
+  }
+
+  async fn_cambiar_proyecto_principal_lead_v2(
+    idLead: number,
+    idProyecto: number,
+    usuarioModificacion: number,
+  ) {
+    const result = await this.dataSource.query(
+      `SELECT * FROM fn_cambiar_proyecto_principal_lead_v2($1, $2, $3)`,
+      [idLead, idProyecto, usuarioModificacion],
+    );
+    return result[0];
+  }
+
   async leads_semanal_ryr(
     data: LeadsSemanalRyrQueryDto,
   ): Promise<ILeadsSemanalFila[]> {
@@ -89,6 +110,19 @@ export class LeadRepository {
       ],
     );
   }
+
+  async fn_guardar_interes_proyectos_lead(dto: GuardarInteresProyectosDto) {
+  const result = await this.dataSource.query(
+    `SELECT * FROM fn_guardar_interes_proyectos_lead($1, $2::jsonb, $3, $4)`,
+    [
+      dto.id_lead,
+      JSON.stringify(dto.intereses),
+      dto.id_proyecto_principal ?? null,
+      dto.usuario_modificacion,
+    ],
+  );
+  return result[0];
+}
   async importar_leads(
     data: IImportarLeads,
   ): Promise<IImportarLeadsResultado[]> {
@@ -236,7 +270,7 @@ async embudoCliente(idLead: number) {
 
   async listar_clientes_potenciales(data: IListarClientesPotenciales) {
 
-    const result: IClientePotencial[] =
+    const result: IClientePotencialRow[] =
       await this.dataSource.query(
         `
       SELECT *
@@ -248,7 +282,9 @@ async embudoCliente(idLead: number) {
         $5,
         $6,
         $7,
-        $8
+        $8,
+        $9,
+        $10
       )
       `,
         [
@@ -259,7 +295,9 @@ async embudoCliente(idLead: number) {
           data.id_fuente ?? null,
           data.id_proyecto ?? null,
           data.id_fase ?? null,
-          data.id_etapa ?? null, // NUEVO
+          data.id_etapa ?? null,
+          data.limit ?? null,    // 👈 p_limit
+          data.offset ?? 0,      // 👈 p_offset
         ],
       );
 
@@ -280,6 +318,158 @@ async embudoCliente(idLead: number) {
 
     return result;
   }
+
+
+  async guardar_datos_cierre(data: IGuardarDatosCierre) {
+
+    const conEstacionamiento = !!data.incluye_estacionamiento;
+
+    const result: { id: number }[] =
+      await this.dataSource.query(
+        `
+      WITH up AS (
+        INSERT INTO com_leads_cierre_datos (
+          id_etapa_cierre,
+          id_proyecto,
+          numero_departamento,
+          fecha_cierre,
+          monto_departamento,
+          separacion_pagada,
+          observaciones,
+          incluye_estacionamiento,
+          numero_estacionamiento,
+          monto_estacionamiento,
+          moneda
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        ON CONFLICT (id_etapa_cierre) DO UPDATE SET
+          id_proyecto             = EXCLUDED.id_proyecto,
+          numero_departamento     = EXCLUDED.numero_departamento,
+          fecha_cierre            = EXCLUDED.fecha_cierre,
+          monto_departamento      = EXCLUDED.monto_departamento,
+          separacion_pagada       = EXCLUDED.separacion_pagada,
+          observaciones           = EXCLUDED.observaciones,
+          incluye_estacionamiento = EXCLUDED.incluye_estacionamiento,
+          numero_estacionamiento  = EXCLUDED.numero_estacionamiento,
+          monto_estacionamiento   = EXCLUDED.monto_estacionamiento,
+          moneda                  = EXCLUDED.moneda,
+          fecha_modificacion      = now()
+        RETURNING id
+      ),
+      flag AS (
+        UPDATE com_leads_etapa_cierre
+        SET datos_cierre = true
+        WHERE id = $1
+        RETURNING id
+      )
+      SELECT id FROM up
+      `,
+        [
+          data.id_etapa_cierre,
+          data.id_proyecto,
+          data.numero_departamento.trim(),
+          data.fecha_cierre,
+          data.monto_departamento,
+          data.separacion_pagada ?? null,
+          data.observaciones?.trim() || null,
+          conEstacionamiento,
+          conEstacionamiento ? data.numero_estacionamiento?.trim() : null,
+          conEstacionamiento ? data.monto_estacionamiento : null,
+          data.moneda,
+        ],
+      );
+
+    return result[0];
+  }
+
+    async obtener_datos_cierre(id_etapa_cierre: number) {
+
+    const result =
+      await this.dataSource.query(
+        `
+      SELECT
+        c.datos_cierre,
+        fp.id     AS forma_pago_id,
+        fp.nombre AS forma_pago_nombre,
+        d.id,
+        d.id_etapa_cierre,
+        d.id_proyecto,
+        d.numero_departamento,
+        to_char(d.fecha_cierre, 'YYYY-MM-DD') AS fecha_cierre,
+        d.monto_departamento::float8          AS monto_departamento,
+        d.separacion_pagada::float8           AS separacion_pagada,
+        d.observaciones,
+        d.incluye_estacionamiento,
+        d.numero_estacionamiento,
+        d.monto_estacionamiento::float8       AS monto_estacionamiento,
+        d.moneda
+      FROM com_leads_etapa_cierre c
+      JOIN com_leads_etapas e ON e.id = c.id_lead_etapa
+      LEFT JOIN com_leads_cierre_datos d ON d.id_etapa_cierre = c.id
+      -- Forma de pago = tipo_credito de la etapa de Negociación
+      LEFT JOIN LATERAL (
+        SELECT o.id, o.nombre
+        FROM com_leads_etapa_negociacion n
+        JOIN com_leads_etapas en ON en.id = n.id_lead_etapa
+        JOIN gen_listado_opciones o ON o.id = n.tipo_credito
+        WHERE en.id_lead = e.id_lead
+        ORDER BY n.id DESC
+        LIMIT 1
+      ) fp ON true
+      -- =========================================================
+      WHERE c.id = $1
+      `,
+        [id_etapa_cierre],
+      );
+
+    const row = result[0];
+    if (!row) return { datos_cierre: false, datos: null, forma_pago: null };
+
+    return {
+      datos_cierre: row.datos_cierre,
+      forma_pago: row.forma_pago_id
+        ? { id: Number(row.forma_pago_id), nombre: row.forma_pago_nombre }
+        : null,
+      datos: row.id
+        ? {
+            id: Number(row.id),
+            id_etapa_cierre: Number(row.id_etapa_cierre),
+            id_proyecto: Number(row.id_proyecto),
+            numero_departamento: row.numero_departamento,
+            fecha_cierre: row.fecha_cierre,
+            monto_departamento: row.monto_departamento,
+            separacion_pagada: row.separacion_pagada,
+            observaciones: row.observaciones,
+            incluye_estacionamiento: row.incluye_estacionamiento,
+            numero_estacionamiento: row.numero_estacionamiento,
+            monto_estacionamiento: row.monto_estacionamiento,
+            moneda: row.moneda,
+          }
+        : null,
+    };
+  }
+
+  async reporte_cierres(data: IReporteCierres) {
+
+    const result: ICierreFila[] =
+      await this.dataSource.query(
+        `
+      SELECT *
+      FROM fn_reporte_cierres($1, $2, $3, $4, $5, $6)
+      `,
+        [
+          data.fecha_inicio ?? null,
+          data.fecha_fin ?? null,
+          data.id_agente ?? null,
+          data.tipo_venta ?? null,
+          data.limit ?? null,
+          data.offset ?? 0,
+        ],
+      );
+
+    return result;
+  }
+
 
   async actualizar_lead_dni_proyecto(
     data: IActualizarLeadDniProyecto,
@@ -348,7 +538,7 @@ async embudoCliente(idLead: number) {
     const result = await this.dataSource.query(
       `
       SELECT *
-      FROM fn_obtener_detalle_lead_cliente($1)
+      FROM fn_obtener_detalle_lead_cliente_v2($1)
     `,
       [id_lead],
     );

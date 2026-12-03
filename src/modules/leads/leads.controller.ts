@@ -18,8 +18,10 @@ import type { Response } from 'express';
 
 
 
-import type { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICrearLead, IImportarLeads, IListarClientesPotenciales, IListarEtapas, IReasignarLead } from './interface/leads.interface';
+import type { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICrearLead, IGuardarDatosCierre, IImportarLeads, IListarClientesPotenciales, IListarEtapas, IReasignarLead, IReporteCierres } from './interface/leads.interface';
 import { LeadsSemanalRyrQueryDto } from './dto.ts/leads-semanal-ryr.dto';
+import { CambiarProyectoPrincipalDto } from './dto.ts/CambiarProyectoPrincipalDto';
+import { GuardarInteresProyectosDto } from './dto.ts/InteresProyectoDto';
 @Controller('lead')
 export class LeadController {
   constructor(private readonly leadService: LeadService) { }
@@ -52,6 +54,12 @@ export class LeadController {
   ) {
     return this.leadService.asignarLeadsReservados(data);
   }
+
+@Post('guardar-interes-proyectos')
+@UseGuards(JwtAuthGuard)
+guardarInteresProyectos(@Body() dto: GuardarInteresProyectosDto) {
+  return this.leadService.guardarInteresProyectos(dto);
+}
 
   @Get('listar-diario/:id_trabajador')
   @UseGuards(JwtAuthGuard)
@@ -122,10 +130,10 @@ export class LeadController {
 
 
   @Get('embudo-cliente/:idLead')
-@UseGuards(JwtAuthGuard)
-embudoCliente(@Param('idLead', ParseIntPipe) idLead: number) {
-  return this.leadService.embudoCliente(idLead);
-}
+  @UseGuards(JwtAuthGuard)
+  embudoCliente(@Param('idLead', ParseIntPipe) idLead: number) {
+    return this.leadService.embudoCliente(idLead);
+  }
   @Get('exportar-cierres')
   @UseGuards(JwtAuthGuard)
   exportarCierres(
@@ -145,6 +153,34 @@ embudoCliente(@Param('idLead', ParseIntPipe) idLead: number) {
     @Body() data: IListarEtapas,
   ) {
     return this.leadService.listarEtapas(data);
+  }
+
+
+
+  // imports: Get, Param, ParseIntPipe de '@nestjs/common'
+
+  @Post('etapa-cierre/datos')
+  @UseGuards(JwtAuthGuard)
+  guardarDatosCierre(
+    @Body() data: IGuardarDatosCierre,
+  ) {
+    return this.leadService.guardarDatosCierre(data);
+  }
+
+  @Get('etapa-cierre/datos/:id_etapa_cierre')
+  @UseGuards(JwtAuthGuard)
+  obtenerDatosCierre(
+    @Param('id_etapa_cierre', ParseIntPipe) id_etapa_cierre: number,
+  ) {
+    return this.leadService.obtenerDatosCierre(id_etapa_cierre);
+  }
+
+  @Post('reporte-cierres')
+  @UseGuards(JwtAuthGuard)
+  reporteCierres(
+    @Body() data: IReporteCierres,
+  ) {
+    return this.leadService.reporteCierres(data);
   }
 
 
@@ -199,6 +235,18 @@ embudoCliente(@Param('idLead', ParseIntPipe) idLead: number) {
     return this.leadService.actualizarLeadDniProyecto(data);
   }
 
+
+  @Get('proyectos-lead/:idLead')
+  @UseGuards(JwtAuthGuard)
+  listarProyectosLead(@Param('idLead', ParseIntPipe) idLead: number) {
+    return this.leadService.listarProyectosLead(idLead);
+  }
+
+  @Post('cambiar-proyecto-principal')
+  @UseGuards(JwtAuthGuard)
+  cambiarProyectoPrincipal(@Body() dto: CambiarProyectoPrincipalDto) {
+    return this.leadService.cambiarProyectoPrincipal(dto);
+  }
   @Get('obtener-etapa-actual/:id_lead')
   @UseGuards(JwtAuthGuard)
   obtenerEtapaActualLead(
