@@ -129,7 +129,7 @@ export class LeadRepository {
     return await this.dataSource.query(
       `
     SELECT *
-    FROM public.fn_importar_leads($1, $2::jsonb, $3)
+    FROM public.fn_importar_leads_v2($1, $2::jsonb, $3)
     `,
       [
         data.id_asesores,

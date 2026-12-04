@@ -4,7 +4,7 @@ import { DataSource } from 'typeorm';
 import { BotService } from './bot.service';
 import type { Salida, RespuestaBot, LeadPayload } from './bot.service';
 
-/** Acciones de fn_crear_lead_v7 en las que NO se creó lead: el caso va a bot_reservaciones */
+/** Acciones de fn_crear_lead_v8 en las que NO se creó lead: el caso va a bot_reservaciones */
 const ACCIONES_SIN_LEAD = ['SIN_ASESOR_ACTIVO', 'PENDIENTE_ASESOR_NO_ACTIVO', 'ASESOR_INVALIDO'];
 
 interface ResultadoLeadCRM {
@@ -19,11 +19,18 @@ interface ResultadoLeadCRM {
     mensaje: string;
 }
 
+/** Resultado de derivar: líneas de log + ids a los que se ancla el resumen */
+interface Derivacion {
+    lineas: string[];
+    leadIds: string[];
+    reservaIds: number[];
+}
+
 /**
  * Conecta el número de WhatsApp del BOT (el de R&R) con BotService (la IA "ARIA").
  *   cliente -> webhook -> BotService -> respuestas por WhatsApp
- *   al completar -> en horario: fn_crear_lead_v7 (uno por proyecto); fuera de horario: tabla bot_reservaciones
- *   al derivar -> resumen de la conversación con IA, impreso SOLO en consola (el cliente no lo recibe)
+ *   al completar -> en horario: fn_crear_lead_v8 (un lead; los demás proyectos se agregan a él); fuera de horario: tabla bot_reservaciones
+ *   al derivar -> resumen de la conversación con IA, guardado SOLO en bot_lead_resumen (no se muestra en ningún lado)
  */
 @Injectable()
 export class BotWaService {
@@ -209,9 +216,9 @@ export class BotWaService {
         }
 
         if (r.accion === 'derivar' || r.accion === 'derivar_incompleto') {
-            const resultados = await this.derivar(to, r);
-            // Sin await: el resumen con IA no debe retrasar los mensajes del cliente
-            void this.imprimirResumen(to, r, resultados);
+            const d = await this.derivar(to, r);
+            // Sin await: el resumen con IA no debe retrasar nada al cliente
+            void this.guardarResumenBot(to, r, d);
         }
     }
 
@@ -225,30 +232,27 @@ export class BotWaService {
         }
     }
 
-    // ───────────────────────── resumen en consola (el cliente NO lo recibe) ─────────────────────────
+    // ───────────────────────── resumen (solo se guarda, no se muestra) ─────────────────────────
 
-    private async imprimirResumen(telefono: string, r: RespuestaBot, resultados: string[]) {
+    /**
+     * Genera el resumen con IA y lo guarda en bot_lead_resumen, anclado a cada lead creado
+     * (o a su reservación si todavía no hay lead). No se imprime ni se expone en ningún endpoint.
+     */
+    private async guardarResumenBot(telefono: string, r: RespuestaBot, d: Derivacion) {
         try {
             const resumen = await this.bot.resumirConversacion(r.historial ?? [], r.datos);
-            const tipo = r.accion === 'derivar' ? 'Datos completos' : 'Derivado antes de completar (pidió asesor)';
-            const omitidos = r.datos?.omitidos?.length ? r.datos.omitidos.join(', ') : '-';
+            if (!resumen) return;
 
-            this.logger.log(
-                [
-                    '',
-                    '══════════════ RESUMEN DE CONVERSACIÓN ══════════════',
-                    `Teléfono : ${telefono}`,
-                    `Resultado: ${tipo}`,
-                    `No quiso dar: ${omitidos}`,
-                    `Leads    : ${resultados.join(' | ') || '-'}`,
-                    '─────────────────────────────────────────────────────',
-                    resumen,
-                    '═════════════════════════════════════════════════════',
-                    '',
-                ].join('\n'),
-            );
+            const resultado = r.accion === 'derivar' ? 'COMPLETO' : 'INCOMPLETO';
+
+            for (const idLead of d.leadIds) {
+                await this.bot.guardarResumen({ telefono, resultado, resumen, datos: r.datos, idLead });
+            }
+            for (const idReservacion of d.reservaIds) {
+                await this.bot.guardarResumen({ telefono, resultado, resumen, datos: r.datos, idReservacion });
+            }
         } catch (e: any) {
-            this.logger.error(`No se pudo imprimir el resumen (${telefono}): ${e?.message}`);
+            this.logger.error(`No se pudo guardar el resumen (${telefono}): ${e?.message}`);
         }
     }
 
@@ -329,9 +333,11 @@ export class BotWaService {
     // ───────────────────────── crear lead en el CRM ─────────────────────────
 
     /**
-     * Llama a fn_crear_lead_v7.
-     *  - idAsesor != null -> el lead se crea con ese asesor (si es válido y está activo/ocupado)
+     * Llama a fn_crear_lead_v8.
+     *  - idAsesor != null -> el lead se crea con ese asesor (si es asesor válido y está activo/ocupado)
      *  - idAsesor == null -> rotación automática
+     *  - Si el cliente ya tiene un lead activo, v8 NO crea otro: agrega el proyecto al lead existente
+     *    (accion CREADO_NUEVO_PROYECTO) o avisa que ya lo tiene (ALERTA), con el asesor de ese lead.
      */
     private async crearLeadCRM(d: {
         idAsesor: number | null;
@@ -343,7 +349,7 @@ export class BotWaService {
         usuario: number;
     }): Promise<ResultadoLeadCRM | undefined> {
         const rows = await this.dataSource.query(
-            `SELECT * FROM public.fn_crear_lead_v7($1::int, $2::int, $3::varchar, $4::varchar, $5::varchar, $6::int, $7::int)`,
+            `SELECT * FROM public.fn_crear_lead_v8($1::int, $2::int, $3::varchar, $4::varchar, $5::varchar, $6::int, $7::int)`,
             [d.idAsesor, d.idProyecto, d.nombre, d.dni, d.telefono, d.idFuente, d.usuario],
         );
         return rows[0];
@@ -355,11 +361,13 @@ export class BotWaService {
      * Dentro del horario de atención (hora de Perú: L-S 9:00-20:00, Dom 9:30-18:30) crea un lead por proyecto.
      * Fuera de horario, o si no hay teléfono / proyecto / asesor disponible / falla el CRM, guarda el caso
      * en bot_reservaciones para derivarlo manualmente después. NO se envía saludo del asesor: él escribe por su cuenta.
-     * Devuelve una línea por proyecto para el resumen de consola.
+     * Devuelve las líneas de log y los ids de leads / reservaciones creados (para anclar el resumen).
      */
-    private async derivar(idWhatsapp: string, r: RespuestaBot): Promise<string[]> {
+    private async derivar(idWhatsapp: string, r: RespuestaBot): Promise<Derivacion> {
         const payloads: LeadPayload[] = r.lead_payloads ?? [];
         const resultados: string[] = [];
+        const leadIds: string[] = [];
+        const reservaIds: number[] = [];
         const enHorario = this.bot.enHorarioAtencion();
 
         // Los leads de formulario de Meta pueden tener su propia fuente en el CRM
@@ -376,7 +384,8 @@ export class BotWaService {
 
         const guardar = async (p: LeadPayload, motivo: string, etiqueta: string) => {
             try {
-                await this.bot.guardarReservacion(idWhatsapp, p, r.datos, r.historial ?? [], motivo, r.accion);
+                const idRes = await this.bot.guardarReservacion(idWhatsapp, p, r.datos, r.historial ?? [], motivo, r.accion);
+                if (idRes) reservaIds.push(idRes);
                 this.logger.log(`bot_reservaciones (${etiqueta}) <- ${motivo}`);
                 resultados.push(`${etiqueta}: guardado en bot_reservaciones (${motivo})`);
             } catch (e: any) {
@@ -412,7 +421,7 @@ export class BotWaService {
                     usuario,
                 });
             } catch (e: any) {
-                this.logger.error(`fn_crear_lead_v7 falló (${etiqueta}): ${e?.message}`, e?.stack);
+                this.logger.error(`fn_crear_lead_v8 falló (${etiqueta}): ${e?.message}`, e?.stack);
                 await guardar(p, 'ERROR_CRM', etiqueta);
                 continue;
             }
@@ -432,6 +441,9 @@ export class BotWaService {
                 continue;
             }
 
+            // Con v8, varios proyectos del mismo cliente caen en el MISMO lead: sin duplicar para no repetir el resumen
+            if (res.id_lead && !leadIds.includes(String(res.id_lead))) leadIds.push(String(res.id_lead));
+
             // TODO notificación: la función solo DEVUELVE debe_notificar / id_asesor_anterior / mensaje.
             // Si el antiguo LeadService.crearLead enviaba la notificación (websocket, push, etc.),
             // llama aquí a ese mismo código usando `res`.
@@ -441,6 +453,6 @@ export class BotWaService {
             );
         }
 
-        return resultados;
+        return { lineas: resultados, leadIds, reservaIds };
     }
 }
