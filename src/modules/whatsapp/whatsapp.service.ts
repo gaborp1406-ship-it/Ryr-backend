@@ -82,6 +82,7 @@ const EXT_POR_MIME: Record<string, string> = {
 interface ContextoLead {
     id_lead: string;
     id_cliente: string;
+    /** Trabajador que está enviando (el logueado), NO el asesor dueño del lead */
     id_asesor: string;
     telefono: string;
     nombre_cliente: string | null;
@@ -121,33 +122,35 @@ export class WhatsappService {
         return (valor ?? '').replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
     }
 
-    /** Obtiene lead + cliente + asesor + número de salida (y WABA) del asesor */
-    private async obtenerContexto(idLead: number): Promise<ContextoLead> {
+    /**
+     * Obtiene lead + cliente + el trabajador que escribe (idTrabajador) y SU número de salida (y WABA).
+     * El mensaje siempre sale por el número de quien está logueado, aunque el lead sea de otro asesor.
+     */
+    private async obtenerContexto(idLead: number, idTrabajador: number): Promise<ContextoLead> {
         const rows = await this.dataSource.query(
-            `SELECT l.id AS id_lead, l.id_cliente, l.id_asesor, c.telefono,
+            `SELECT l.id AS id_lead, l.id_cliente, t.id AS id_asesor, c.telefono,
                     c.nombres AS nombre_cliente,
                     t.nombre_abrev AS nombre_asesor,
                     n.id AS id_numero_salida, n.phone_number_id, n.waba_id
                FROM com_leads l
                JOIN com_clientes c ON c.id = l.id_cliente
-          LEFT JOIN per_trabajador t ON t.id = l.id_asesor
+               JOIN per_trabajador t ON t.id = $2
           LEFT JOIN trabajador_numero_salida n
-                 ON n.id_trabajador = l.id_asesor AND n.activo = true
+                 ON n.id_trabajador = t.id AND n.activo = true
               WHERE l.id = $1`,
-            [idLead],
+            [idLead, idTrabajador],
         );
         const ctx = rows[0];
-        if (!ctx) throw new NotFoundException('Lead no encontrado');
-        if (!ctx.id_asesor) throw new BadRequestException('El lead no tiene asesor asignado');
+        if (!ctx) throw new NotFoundException('Lead o trabajador no encontrado');
         if (!ctx.phone_number_id) {
-            throw new BadRequestException('El asesor no tiene un número de WhatsApp configurado');
+            throw new BadRequestException('Tu usuario no tiene un número de WhatsApp configurado');
         }
         if (!ctx.telefono) throw new BadRequestException('El cliente no tiene teléfono');
         return ctx;
     }
 
     /**
-     * Guarda el mensaje anclado al CLIENTE (id_cliente).
+     * Guarda el mensaje anclado al CLIENTE (id_cliente) y al NÚMERO por el que salió/entró.
      * id_lead queda como referencia de qué lead lo originó (puede ser null).
      */
     private async guardarMensaje(p: {
@@ -300,11 +303,11 @@ export class WhatsappService {
     }
 
     /**
-     * Plantillas que puede escoger el asesor de ESE lead (las de su WABA):
+     * Plantillas que puede escoger el trabajador logueado (las de SU WABA):
      * aprobadas, soportadas y sin los saludos (esos van por "Enviar saludo").
      */
-    async listarPlantillas(idLead: number, refrescar = false): Promise<PlantillaWsp[]> {
-        const ctx = await this.obtenerContexto(idLead);
+    async listarPlantillas(idLead: number, idTrabajador: number, refrescar = false): Promise<PlantillaWsp[]> {
+        const ctx = await this.obtenerContexto(idLead, idTrabajador);
         const todas = await this.obtenerPlantillasMeta(ctx.waba_id as string, refrescar);
         return todas
             .filter((p) => p.estado === 'APPROVED' && p.soportada && !p.nombre.startsWith(PREFIJO_SALUDO))
@@ -356,7 +359,7 @@ export class WhatsappService {
         if (plantilla.nombre.startsWith(PREFIJO_SALUDO)) {
             const asesor = this.limpiarParametro(ctx.nombre_asesor ?? '');
             if (!asesor) {
-                throw new BadRequestException('El asesor del lead no tiene nombre abreviado registrado');
+                throw new BadRequestException('Tu usuario no tiene nombre abreviado registrado');
             }
             auto = [asesor];
         } else {
@@ -399,9 +402,9 @@ export class WhatsappService {
 
     // ───────────────────────── enviar ─────────────────────────
 
-    async enviarTexto(idLead: number, texto: string, usuario?: number) {
+    async enviarTexto(idLead: number, idTrabajador: number, texto: string, usuario?: number) {
         if (!texto?.trim()) throw new BadRequestException('El mensaje está vacío');
-        const ctx = await this.obtenerContexto(idLead);
+        const ctx = await this.obtenerContexto(idLead, idTrabajador);
 
         let wamid: string;
         try {
@@ -432,13 +435,14 @@ export class WhatsappService {
     /** Envía la plantilla elegida por el asesor (los parámetros se autocompletan si no vienen) */
     async enviarPlantilla(
         idLead: number,
+        idTrabajador: number,
         nombrePlantilla: string,
         idioma = 'es',
         parametros: string[] = [],
         usuario?: number,
     ) {
         if (!nombrePlantilla) throw new BadRequestException('Falta el nombre de la plantilla');
-        const ctx = await this.obtenerContexto(idLead);
+        const ctx = await this.obtenerContexto(idLead, idTrabajador);
         return this.enviarPlantillaConContexto(ctx, idLead, nombrePlantilla, idioma, parametros, usuario);
     }
 
@@ -492,10 +496,10 @@ export class WhatsappService {
 
     /**
      * Saludo general: el backend decide si va "días" o "tardes" según la hora de Lima
-     * y completa el nombre abreviado del asesor del lead.
+     * y completa el nombre abreviado del trabajador logueado.
      */
-    async enviarSaludo(idLead: number, usuario?: number) {
-        const ctx = await this.obtenerContexto(idLead);
+    async enviarSaludo(idLead: number, idTrabajador: number, usuario?: number) {
+        const ctx = await this.obtenerContexto(idLead, idTrabajador);
         const nombrePlantilla = this.seleccionarPlantillaSaludo();
         const idioma = process.env.WA_PLANTILLA_IDIOMA || 'es';
         return this.enviarPlantillaConContexto(ctx, idLead, nombrePlantilla, idioma, [], usuario);
@@ -504,7 +508,13 @@ export class WhatsappService {
     // ───────────────────── archivos (imagen / video / PDF) ─────────────────────
 
     /** Envía un archivo en medio del chat (solo con la ventana de 24 h abierta) */
-    async enviarArchivo(idLead: number, archivo: ArchivoSubido, caption?: string, usuario?: number) {
+    async enviarArchivo(
+        idLead: number,
+        idTrabajador: number,
+        archivo: ArchivoSubido,
+        caption?: string,
+        usuario?: number,
+    ) {
         if (!archivo?.buffer?.length) throw new BadRequestException('No se recibió ningún archivo');
 
         const tipo = TIPOS_PERMITIDOS[archivo.mimetype];
@@ -518,7 +528,7 @@ export class WhatsappService {
             throw new BadRequestException(`El archivo supera el máximo de ${LIMITE_MB[tipo]} MB para ${nombreTipo}`);
         }
 
-        const ctx = await this.obtenerContexto(idLead);
+        const ctx = await this.obtenerContexto(idLead, idTrabajador);
         const texto = (caption ?? '').trim();
         const ruta = await this.guardarArchivo(archivo.buffer, archivo.originalname);
         const media: MediaGuardada = { ruta, mime: archivo.mimetype, nombre: archivo.originalname };
@@ -622,42 +632,43 @@ export class WhatsappService {
         };
     }
 
-    // ───────────────────── conversación del CLIENTE ─────────────────────
+    // ───────────────────── conversación del trabajador con el CLIENTE ─────────────────────
 
     /**
-     * El front sigue enviando el id del lead; aquí se resuelve a su cliente,
-     * por lo que se ve la conversación completa del cliente (todos sus leads).
+     * Conversación del cliente del lead, pero SOLO la que pasó por el número del
+     * trabajador logueado. Así cada asesor ve su propio chat con el cliente.
+     * La ventana de 24 h también se calcula con su número (WhatsApp la cuenta por número de negocio).
      */
-    async obtenerConversacion(idLead: number, limite = 200) {
+    async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
         const mensajes = await this.dataSource.query(
             `SELECT * FROM (
-                SELECT id, direccion, tipo, contenido, estado, error, fecha_creacion,
-                       media_mime, media_nombre, media_url,
-                       (media_ruta IS NOT NULL) AS tiene_archivo
-                  FROM com_lead_mensajes
-                 WHERE id_cliente = (SELECT id_cliente FROM com_leads WHERE id = $1)
-              ORDER BY fecha_creacion DESC, id DESC
-                 LIMIT $2
+                SELECT m.id, m.direccion, m.tipo, m.contenido, m.estado, m.error, m.fecha_creacion,
+                       m.media_mime, m.media_nombre, m.media_url,
+                       (m.media_ruta IS NOT NULL) AS tiene_archivo
+                  FROM com_lead_mensajes m
+                 WHERE m.id_cliente = (SELECT id_cliente FROM com_leads WHERE id = $1)
+                   AND m.id_numero_salida IN (
+                         SELECT n.id FROM trabajador_numero_salida n
+                          WHERE n.id_trabajador = $2 AND n.activo = true)
+              ORDER BY m.fecha_creacion DESC, m.id DESC
+                 LIMIT $3
              ) t ORDER BY fecha_creacion ASC, id ASC`,
-            [idLead, limite],
+            [idLead, idTrabajador, limite],
         );
 
-        // ¿Se puede escribir texto libre? WhatsApp cuenta la ventana de 24 h
-        // por NÚMERO de negocio: solo cuenta lo que el cliente escribió
-        // al número de salida del asesor de este lead.
         const ventana = await this.dataSource.query(
             `SELECT COALESCE(
                 MAX(m.fecha_creacion) > timezone('America/Lima', now()) - interval '24 hours',
                 false) AS abierta
                FROM com_leads l
                JOIN trabajador_numero_salida n
-                 ON n.id_trabajador = l.id_asesor AND n.activo = true
+                 ON n.id_trabajador = $2 AND n.activo = true
           LEFT JOIN com_lead_mensajes m
                  ON m.id_cliente = l.id_cliente
                 AND m.direccion = 'ENTRANTE'
                 AND m.id_numero_salida = n.id
               WHERE l.id = $1`,
-            [idLead],
+            [idLead, idTrabajador],
         );
 
         return { ventana_abierta: ventana[0]?.abierta ?? false, mensajes };
@@ -738,7 +749,8 @@ export class WhatsappService {
         );
         const numero = numeros[0];
         if (!numero) {
-            this.logger.warn(`phone_number_id ${phoneNumberId} no está asociado a ningún asesor`);
+            // Número que no es de un asesor (bot, campañas, etc.): lo atienden otros servicios
+            this.logger.debug(`Entrante: phone_number_id ${phoneNumberId} no está asociado a ningún asesor`);
             return;
         }
 

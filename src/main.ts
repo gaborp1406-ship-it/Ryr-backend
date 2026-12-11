@@ -27,7 +27,7 @@ app.enableCors({
   ],
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-bot-key'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-bot-key' ,'x-id-trabajador',],
 });
 
   await app.listen(process.env.PORT ?? 3000);

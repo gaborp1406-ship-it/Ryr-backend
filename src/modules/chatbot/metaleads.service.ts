@@ -4,6 +4,7 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { DataSource } from 'typeorm';
 import { BotService } from './bot.service';
 import { BotWaService } from './botwaservice'; // ajusta la ruta si tu archivo se llama distinto
+import { mapearCampos } from './formulario.util';
 
 interface EventoLead {
     leadgen_id: string;
@@ -12,22 +13,18 @@ interface EventoLead {
     ad_id: string | null;
 }
 
-interface CamposFormulario {
-    nombreCompleto?: string;
-    nombres?: string;
-    apellidos?: string;
-    telefono?: string;
-    email?: string;
-    dni?: string;
-    dormitorios?: string;
-    presupuesto?: string;
-}
-
 /**
  * Formularios de anuncios de Meta (Lead Ads) -> ARIA
  *   Meta (webhook leadgen) -> pide los datos del lead a la Graph API -> deja la sesión de ARIA con
  *   lo que el cliente ya llenó -> envía la plantilla de WhatsApp -> el cliente responde -> ARIA continúa
  *   solo con lo que falta.
+ *
+ * Video: si defines WA_TEMPLATE_FORMULARIO_VIDEO (plantilla aprobada con encabezado de video) y el proyecto
+ * del formulario tiene video, el video viaja DENTRO de la plantilla. Si no, el bot lo envía cuando el cliente responde.
+ *
+ * Variables de entorno relevantes:
+ *   FORM_MAX_EDAD_MINUTOS  (def. 30)  leads con más antigüedad que esto NO reciben plantilla (estado EXPIRADO)
+ *   FORM_ESPERA_WA_SEGUNDOS (def. 40) espera antes de decidir si se envía la plantilla
  */
 @Injectable()
 export class MetaLeadsService {
@@ -80,7 +77,8 @@ export class MetaLeadsService {
             for (const change of entry?.changes ?? []) {
                 if (change?.field !== 'leadgen' || !change?.value?.leadgen_id) continue;
                 const v = change.value;
-                await this.procesarLead({
+                // Sin await: cada lead espera unos segundos a ver si el cliente escribe por WhatsApp
+                void this.procesarLead({
                     leadgen_id: String(v.leadgen_id),
                     form_id: String(v.form_id ?? ''),
                     page_id: String(v.page_id ?? entry?.id ?? ''),
@@ -93,7 +91,11 @@ export class MetaLeadsService {
     // ───────────────────────── flujo de un lead ─────────────────────────
 
     private async procesarLead(ev: EventoLead) {
-        // Meta reintenta avisos: cada leadgen_id se procesa una sola vez
+        const permitidas = (process.env.META_PAGE_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+        if (permitidas.length && !permitidas.includes(ev.page_id)) {
+            this.logger.log(`Lead ${ev.leadgen_id} de la página ${ev.page_id}: fuera de META_PAGE_IDS, se ignora`);
+            return;
+        }
         const ins = await this.dataSource.query(
             `INSERT INTO meta_leads (leadgen_id, form_id, page_id, ad_id)
              VALUES ($1, $2, $3, $4)
@@ -109,7 +111,13 @@ export class MetaLeadsService {
 
         try {
             const lead = await this.obtenerLead(ev.leadgen_id);
-            const campos = this.mapear(lead?.field_data ?? []);
+            const campos = mapearCampos(lead?.field_data ?? []);
+
+            // Log para ver exactamente qué preguntas trae el formulario y si el nombre se detectó
+            this.logger.log(
+                `Form ${ev.form_id} campos=[${(lead?.field_data ?? []).map((x: any) => x.name).join(', ')}] -> nombre=${campos.nombres ?? campos.nombreCompleto ?? 'NO'} tel=${campos.telefono ? 'sí' : 'NO'}`,
+            );
+
             const idProyecto = await this.proyectoDelFormulario(ev.form_id);
             const extra = {
                 created_time: lead?.created_time,
@@ -119,7 +127,35 @@ export class MetaLeadsService {
                 email: campos.email,
             };
 
-            const pre = await this.bot.precargarLeadFormulario({ ...campos, telefono: campos.telefono ?? '', idProyecto });
+            // 0) Aviso tardío: Meta reintenta los webhooks por horas si el servidor no respondió a tiempo.
+            //    La plantilla solo sirve para leads recientes; uno viejo se deja registrado para trabajarlo a mano.
+            const maxEdadMin = Number(process.env.FORM_MAX_EDAD_MINUTOS ?? 30);
+            const edadMin = this.edadEnMinutos(lead?.created_time);
+            if (maxEdadMin > 0 && edadMin > maxEdadMin) {
+                await this.marcar(
+                    id,
+                    'EXPIRADO',
+                    `Aviso recibido ${Math.round(edadMin)} min después del formulario: no se envió plantilla`,
+                    lead,
+                    extra,
+                    undefined,
+                    campos.nombres ?? campos.nombreCompleto,
+                );
+                this.logger.warn(
+                    `Lead ${ev.leadgen_id}: llegó ${Math.round(edadMin)} min tarde, se ignora (sin plantilla ni tocar sesión)`,
+                );
+                return;
+            }
+
+            // 1) Se deja la sesión lista con lo que llenó el cliente. Si ya había escrito por WhatsApp
+            //    (el formulario llegó como mensaje), solo se le suman los datos y el proyecto del formulario.
+            const pre = await this.bot.precargarLeadFormulario({
+                ...campos,
+                telefono: campos.telefono ?? '',
+                idProyecto,
+                origen: 'formulario',
+                conservarSiActiva: true,
+            });
             if (!pre) {
                 await this.marcar(id, 'SIN_TELEFONO', 'El formulario no trae un teléfono válido', lead, extra);
                 return;
@@ -130,19 +166,95 @@ export class MetaLeadsService {
 
             await this.marcar(id, 'SESION_LISTA', null, lead, extra, pre.telefono, pre.datos.nombres ?? campos.nombreCompleto);
 
+            // 2) Si ya había una conversación activa, el cliente YA escribió: nunca se envía plantilla.
+            if (pre.reutilizada) {
+                await this.marcar(id, 'ATENDIDO_WSP', null);
+                this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): ya tenía conversación activa, no se envía plantilla`);
+                return;
+            }
+
+            // 3) Espera corta: Meta puede mandar el mensaje del formulario por WhatsApp antes o después de este aviso.
+            const espera = Number(process.env.FORM_ESPERA_WA_SEGUNDOS ?? 40);
+            if (espera > 0) await new Promise((r) => setTimeout(r, espera * 1000));
+
+            if (await this.yaEscribioPorWhatsapp(id, pre.idSesion, pre.telefono, edadMin)) {
+                await this.marcar(id, 'ATENDIDO_WSP', null);
+                this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): el cliente ya escribió por WhatsApp, no se envía plantilla`);
+                return;
+            }
+
+            // 4) No escribió: se le envía la plantilla de bienvenida (con el video del proyecto si la plantilla lo tiene)
+            const plantillaVideo = process.env.WA_TEMPLATE_FORMULARIO_VIDEO;
+            const videoUrl = idProyecto && plantillaVideo ? await this.bot.videoProyecto(idProyecto) : null;
+
+            // Última verificación justo antes de enviar (resolver el video toma tiempo)
+            if (await this.yaEscribioPorWhatsapp(id, pre.idSesion, pre.telefono, edadMin)) {
+                await this.marcar(id, 'ATENDIDO_WSP', null);
+                this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): el cliente escribió justo antes de enviar, no se envía plantilla`);
+                return;
+            }
+
             await this.botWa.enviarPlantilla(
                 pre.telefono,
-                process.env.WA_TEMPLATE_FORMULARIO || 'bienvenida_formulario',
+                videoUrl ? plantillaVideo! : (process.env.WA_TEMPLATE_FORMULARIO || 'bienvenida_formulario'),
                 process.env.WA_TEMPLATE_IDIOMA || 'es',
                 [pre.primerNombre || 'cliente', pre.proyecto ?? 'nuestros proyectos'],
+                videoUrl ?? undefined,
             );
+            if (videoUrl && pre.proyecto) await this.bot.marcarProyectoEnviado(pre.idSesion, pre.proyecto);
+
             await this.marcar(id, 'PLANTILLA_ENVIADA', null);
-            this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}) -> plantilla enviada`);
+            this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}) -> plantilla enviada${videoUrl ? ' con video' : ''}`);
         } catch (e: any) {
             const msg = e?.response?.data?.error?.message ?? e?.message ?? 'error desconocido';
             this.logger.error(`Lead ${ev.leadgen_id}: ${msg}`);
             await this.marcar(id, 'ERROR', String(msg).slice(0, 500));
         }
+    }
+
+    /** Minutos desde que el cliente llenó el formulario (0 si Meta no manda la fecha) */
+    private edadEnMinutos(createdTime?: string): number {
+        if (!createdTime) return 0;
+        // Graph devuelve "+0000" sin dos puntos: se normaliza para que Date lo entienda siempre
+        const t = new Date(String(createdTime).replace(/([+-]\d{2})(\d{2})$/, '$1:$2')).getTime();
+        return Number.isFinite(t) ? Math.max(0, (Date.now() - t) / 60000) : 0;
+    }
+
+    /**
+     * ¿El cliente ya escribió por WhatsApp DESPUÉS de llenar el formulario?
+     * Busca la sesión por teléfono (todas sus formas) y también por BSUID: cuando el cliente usa username,
+     * su sesión se guarda con el BSUID y el teléfono queda en datos->>'celular'.
+     */
+    private async yaEscribioPorWhatsapp(
+        idMetaLead: number | string,
+        idSesion: string,
+        telefono: string,
+        edadMin: number,
+    ): Promise<boolean> {
+        const marca = await this.dataSource.query(`SELECT estado FROM meta_leads WHERE id = $1`, [idMetaLead]);
+        if (marca[0]?.estado === 'ATENDIDO_WSP') return true;
+
+        const d = String(telefono ?? '').replace(/\D/g, '');
+        const claves = new Set<string>([idSesion]);
+        if (d) {
+            claves.add(d);
+            claves.add(d.slice(-9));
+            claves.add(`51${d.slice(-9)}`);
+        }
+        // Desde que se llenó el formulario (mínimo 10 min de margen)
+        const minutos = Math.max(10, Math.ceil(edadMin) + 10);
+
+        const rows = await this.dataSource.query(
+            `SELECT 1
+               FROM bot_sesion s
+              WHERE (s.telefono = ANY($1::text[]) OR s.datos->>'celular' = ANY($1::text[]))
+                AND COALESCE(jsonb_array_length(s.historial::jsonb), 0) > 0
+                AND COALESCE(s.fecha_actualizacion, s.fecha_creacion)
+                    >= timezone('America/Lima', now()) - make_interval(mins => $2::int)
+              LIMIT 1`,
+            [[...claves], minutos],
+        );
+        return rows.length > 0;
     }
 
     /** Datos del lead desde la Graph API (con el token de la página) */
@@ -166,35 +278,6 @@ export class MetaLeadsService {
             [formId],
         );
         return rows[0]?.id_proyecto ? Number(rows[0].id_proyecto) : null;
-    }
-
-    // ───────────────────────── mapeo de campos ─────────────────────────
-
-    private clave(nombre: string): string {
-        return String(nombre ?? '')
-            .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-            .toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    }
-
-    /** Convierte los campos del formulario (estándar y preguntas personalizadas) a los datos de ARIA */
-    private mapear(fieldData: { name: string; values: string[] }[]): CamposFormulario {
-        const out: CamposFormulario = {};
-
-        for (const f of fieldData ?? []) {
-            const k = this.clave(f?.name);
-            const v = String(f?.values?.[0] ?? '').replace(/_/g, ' ').trim();
-            if (!v) continue;
-
-            if (k === 'full_name' || k === 'nombre_completo') out.nombreCompleto = v;
-            else if (k === 'first_name' || k === 'nombre' || k === 'nombres') out.nombres = v;
-            else if (k === 'last_name' || k === 'apellido' || k === 'apellidos') out.apellidos = v;
-            else if (k === 'email' || k === 'correo') out.email = v;
-            else if (k === 'phone_number' || /phone|telefono|celular|whatsapp/.test(k)) out.telefono = v;
-            else if (/dni|documento/.test(k)) out.dni = v;
-            else if (/dormitorio|habitacion|cuarto/.test(k)) out.dormitorios = v;
-            else if (/presupuesto/.test(k)) out.presupuesto = v;
-        }
-        return out;
     }
 
     // ───────────────────────── registro ─────────────────────────

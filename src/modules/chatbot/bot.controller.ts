@@ -1,4 +1,5 @@
 import {
+    BadRequestException,
     Body,
     Controller,
     ForbiddenException,
@@ -6,18 +7,34 @@ import {
     Headers,
     HttpCode,
     Param,
+    ParseIntPipe,
     Post,
+    Query,
 } from '@nestjs/common';
 import { BotService } from './bot.service';
+import { BotWaService } from './botwaservice';
 
 @Controller('bot')
 export class BotController {
-    constructor(private readonly botService: BotService) { }
+    constructor(
+        private readonly botService: BotService,
+        private readonly botWa: BotWaService,
+    ) { }
 
     /** Si defines BOT_API_KEY en el .env, hay que enviarla en el header x-bot-key */
     private validarLlave(llave?: string) {
         const esperada = process.env.BOT_API_KEY;
         if (esperada && llave !== esperada) throw new ForbiddenException('Llave inválida');
+    }
+
+    /**
+     * Igual que validarLlave, pero OBLIGA a tener BOT_API_KEY: estos endpoints tocan el CRM y
+     * muestran datos personales, así que no pueden quedar abiertos si olvidas definirla.
+     */
+    private validarLlaveEstricta(llave?: string) {
+        const esperada = process.env.BOT_API_KEY;
+        if (!esperada) throw new ForbiddenException('Define BOT_API_KEY en el .env para usar este endpoint');
+        if (llave !== esperada) throw new ForbiddenException('Llave inválida');
     }
 
     /**
@@ -47,5 +64,46 @@ export class BotController {
     reiniciar(@Body() body: { telefono: string }, @Headers('x-bot-key') llave?: string) {
         this.validarLlave(llave);
         return this.botService.reiniciar(body?.telefono);
+    }
+
+    // ───────────────────────── reservaciones (leads de la noche) ─────────────────────────
+
+    /** Lista reservaciones por estado: PENDIENTE (por defecto) | DERIVADO | REVISAR | ERROR | DERIVANDO */
+    @Get('reservaciones')
+    listarReservaciones(
+        @Headers('x-bot-key') llave?: string,
+        @Query('estado') estado = 'PENDIENTE',
+        @Query('limite') limite = '100',
+    ) {
+        this.validarLlaveEstricta(llave);
+        return this.botWa.listarReservaciones(estado, Number(limite));
+    }
+
+    /**
+     * Deriva al CRM todas las reservaciones PENDIENTES (en orden de llegada).
+     * Body opcional: { "ids": [1, 2], "limite": 100 }. Si no hay asesores activos, se detiene.
+     */
+    @Post('reservaciones/derivar')
+    @HttpCode(200)
+    derivarReservaciones(
+        @Body() body: { ids?: number[]; limite?: number },
+        @Headers('x-bot-key') llave?: string,
+    ) {
+        this.validarLlaveEstricta(llave);
+        return this.botWa.derivarReservaciones({ ids: body?.ids, limite: body?.limite });
+    }
+
+    /** Devuelve una reservación REVISAR / ERROR a PENDIENTE, después de corregirla */
+    @Post('reservaciones/:id/reabrir')
+    @HttpCode(200)
+    async reabrirReservacion(
+        @Param('id', ParseIntPipe) id: number,
+        @Headers('x-bot-key') llave?: string,
+    ) {
+        this.validarLlaveEstricta(llave);
+        if (!(await this.botWa.reabrirReservacion(id))) {
+            throw new BadRequestException('La reservación no existe o no está en REVISAR / ERROR');
+        }
+        return { reabierta: true, id };
     }
 }

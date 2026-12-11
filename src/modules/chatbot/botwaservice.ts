@@ -1,11 +1,15 @@
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { DataSource } from 'typeorm';
-import { BotService } from './bot.service';
+import { BotService, esOrigenFormulario } from './bot.service';
+import { esMensajeFormulario, parsearTextoFormulario } from './formulario.util';
 import type { Salida, RespuestaBot, LeadPayload } from './bot.service';
 
 /** Acciones de fn_crear_lead_v8 en las que NO se creó lead: el caso va a bot_reservaciones */
 const ACCIONES_SIN_LEAD = ['SIN_ASESOR_ACTIVO', 'PENDIENTE_ASESOR_NO_ACTIVO', 'ASESOR_INVALIDO'];
+
+/** Eventos de WhatsApp que NO son un mensaje del cliente: no se contestan (ni con "solo leo texto") */
+const TIPOS_SIN_RESPUESTA = ['reaction', 'request_welcome', 'system', 'ephemeral', 'sticker'];
 
 interface ResultadoLeadCRM {
     id_lead: string | null;
@@ -57,9 +61,9 @@ export class BotWaService {
     private get graphUrl(): string {
         return `https://graph.facebook.com/${process.env.WA_API_VERSION || 'v21.0'}`;
     }
-
     private get headers() {
-        return { Authorization: `Bearer ${process.env.WA_TOKEN}` };
+        const token = process.env.WA_BOT_TOKEN || process.env.WA_TOKEN;
+        return { Authorization: `Bearer ${token}` };
     }
 
     /**
@@ -187,18 +191,34 @@ export class BotWaService {
         const phoneId = this.botPhoneId!;
         const to = id; // teléfono o BSUID
 
+        // Reacciones, eventos del sistema, bienvenida del anuncio...: no son un mensaje para contestar
+        if (TIPOS_SIN_RESPUESTA.includes(msg.type)) {
+            this.logger.log(`Mensaje tipo "${msg.type}" de ${to}: no requiere respuesta`);
+            return;
+        }
+
         this.marcarLeido(phoneId, msg.id); // sin await: no bloquea
 
-        const texto = this.extraerTexto(msg);
+        let texto = this.extraerTexto(msg);
         if (!texto) {
+            // Se deja el tipo en el log para saber qué mandó el cliente (audio, imagen, ubicación...)
+            this.logger.warn(`Mensaje tipo "${msg.type}" sin texto de ${to}: ${JSON.stringify(msg).slice(0, 300)}`);
             await this.enviar(phoneId, to, {
                 tipo: 'texto',
-                texto: 'Por el momento solo puedo leer mensajes de texto. ¿Podría escribirlo, por favor?',
+               texto: 'Por ahora solo puedo leer mensajes de texto. ¿Podrías escribirlo, por favor?',
             });
             return;
         }
 
-        const r: RespuestaBot = await this.bot.procesarMensaje(to, texto);
+        // Si el cliente llegó desde un anuncio, Meta manda `referral` con el anuncio
+        const proyectoReferido = await this.proyectoDelAnuncio(msg?.referral);
+
+        // Formulario de Meta enviado como mensaje: "Completé el formulario... DNI: ... Full name: ..."
+        if (esMensajeFormulario(texto)) {
+            texto = await this.prepararFormularioWa(to, texto, proyectoReferido);
+        }
+
+        const r: RespuestaBot = await this.bot.procesarMensaje(to, texto, proyectoReferido);
 
         for (const m of r.mensajes as Salida[]) {
             const wamid = await this.enviar(phoneId, to, m);
@@ -216,43 +236,197 @@ export class BotWaService {
         }
 
         if (r.accion === 'derivar' || r.accion === 'derivar_incompleto') {
-            const d = await this.derivar(to, r);
-            // Sin await: el resumen con IA no debe retrasar nada al cliente
-            void this.guardarResumenBot(to, r, d);
+            // El cliente ya recibió todo: aquí sí se puede esperar. La ficha se genera ANTES de derivar
+            // para que quede también en la reservación (fuera de horario) y no se pierda.
+            const resumen = await this.generarResumen(r);
+            const d = await this.derivar(to, r, resumen);
+            await this.guardarResumenBot(to, r, d, resumen);
+        }
+    }
+
+    /**
+     * El formulario llegó como texto: se leen sus datos, se deja la sesión lista y se devuelve el texto
+     * con el que el bot debe continuar (así NO vuelve a preguntar nombre, DNI ni teléfono).
+     */
+    private async prepararFormularioWa(to: string, texto: string, proyectoReferido?: string): Promise<string> {
+        try {
+            const campos = parsearTextoFormulario(texto);
+
+            let idProyecto: number | null = null;
+            if (proyectoReferido) {
+                const rows = await this.dataSource.query(
+                    `SELECT id FROM gen_proyecto WHERE estado = 1 AND trim(nombre) = $1 LIMIT 1`,
+                    [proyectoReferido],
+                );
+                idProyecto = rows[0]?.id ? Number(rows[0].id) : null;
+            }
+
+            // Sin proyecto del anuncio: se busca el del formulario que este mismo cliente acaba de enviar (leadgen)
+            const telefonos = this.telefonosPosibles(to, campos.telefono);
+            if (!idProyecto) idProyecto = await this.proyectoPorFormularioReciente(telefonos);
+
+            const pre = await this.bot.precargarLeadFormulario({
+                ...campos,
+                // El teléfono de contacto es el de WhatsApp; el del formulario solo si no se ve el número
+                telefono: this.esTelefono(to) ? to : (campos.telefono ?? ''),
+                idSesion: to,
+                idProyecto,
+                origen: 'formulario_wa',
+                conservarSiActiva: true,
+            });
+
+            this.logger.log(
+                `Formulario por WhatsApp (${to}): nombre=${campos.nombres ?? campos.nombreCompleto ?? 'NO'} dni=${campos.dni ? 'sí' : 'NO'} tel=${campos.telefono ? 'sí' : 'NO'} proyecto=${pre?.proyecto ?? proyectoReferido ?? 'NO'}`,
+            );
+            // Avisa al aviso leadgen (si llega) de que el cliente ya escribió: no se enviará la plantilla
+            if (pre) await this.marcarFormularioAtendido(telefonos);
+            return pre ? 'Hola, quiero más información' : texto;
+        } catch (e: any) {
+            this.logger.error(`No se pudo leer el formulario de ${to}: ${e?.message}`, e?.stack);
+            return texto;
+        }
+    }
+
+    /** Formas en que puede estar guardado el teléfono del cliente (WhatsApp y formulario) */
+    private telefonosPosibles(...ids: (string | undefined)[]): string[] {
+        const out = new Set<string>();
+        for (const x of ids) {
+            const d = String(x ?? '').replace(/\D/g, '');
+            if (!d) continue;
+            out.add(d);
+            if (/^9\d{8}$/.test(d)) out.add(`51${d}`);
+        }
+        return [...out];
+    }
+
+    /** Proyecto del último formulario (leadgen) de este cliente, vía bot_formulario_proyecto */
+    private async proyectoPorFormularioReciente(telefonos: string[]): Promise<number | null> {
+        if (!telefonos.length) return null;
+        try {
+            const rows = await this.dataSource.query(
+                `SELECT bfp.id_proyecto
+                   FROM meta_leads m
+                   JOIN bot_formulario_proyecto bfp ON bfp.form_id::text = m.form_id::text
+                  WHERE m.telefono = ANY($1::text[])
+                  ORDER BY m.id DESC LIMIT 1`,
+                [telefonos],
+            );
+            return rows[0]?.id_proyecto ? Number(rows[0].id_proyecto) : null;
+        } catch (e: any) {
+            this.logger.warn(`No se pudo buscar el formulario reciente: ${e?.message}`);
+            return null;
+        }
+    }
+
+    /** El cliente ya escribió: el aviso leadgen que estaba esperando no debe enviar la plantilla */
+    private async marcarFormularioAtendido(telefonos: string[]) {
+        if (!telefonos.length) return;
+        try {
+            await this.dataSource.query(
+                `UPDATE meta_leads SET estado = 'ATENDIDO_WSP'
+                  WHERE telefono = ANY($1::text[]) AND estado = 'SESION_LISTA'`,
+                [telefonos],
+            );
+        } catch (e: any) {
+            this.logger.warn(`No se pudo marcar el formulario como atendido: ${e?.message}`);
         }
     }
 
     private extraerTexto(msg: any): string {
         switch (msg.type) {
             case 'text': return msg.text?.body ?? '';
-            case 'button': return msg.button?.text ?? '';
+            case 'button': return msg.button?.text ?? msg.button?.payload ?? '';
             case 'interactive':
                 return msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title ?? '';
+            // Una foto, video o documento con texto: se atiende el texto
+            case 'image':
+            case 'video':
+            case 'document':
+                return msg[msg.type]?.caption ?? '';
             default: return '';
+        }
+    }
+
+    /**
+     * Proyecto del anuncio Click-to-WhatsApp.
+     * 1) Por source_id (ID del anuncio) en bot_anuncio_proyecto.
+     * 2) Respaldo: nombre del proyecto como palabra completa en el titular/texto del anuncio,
+     *    solo si coincide EXACTAMENTE un proyecto (así "arquitectura que eleva" no confunde con "Eleva").
+     */
+    private async proyectoDelAnuncio(ref: any): Promise<string | undefined> {
+        if (!ref) return undefined;
+        try {
+            if (ref.source_id) {
+                const rows = await this.dataSource.query(
+                    `SELECT p.nombre
+                       FROM bot_anuncio_proyecto a
+                       JOIN gen_proyecto p ON p.id = a.id_proyecto
+                      WHERE a.source_id = $1`,
+                    [String(ref.source_id)],
+                );
+                if (rows[0]?.nombre) return String(rows[0].nombre).trim();
+            }
+
+            const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+            const texto = norm(`${ref.headline ?? ''} ${ref.body ?? ''}`);
+            const todos = norm(process.env.BOT_PROYECTO_TODOS || 'Todos');
+            const proyectos = await this.dataSource.query(`SELECT nombre FROM gen_proyecto WHERE estado = 1`);
+
+            const coinciden = proyectos.filter((p: any) => {
+                const n = norm(String(p.nombre).trim());
+                if (!n || n === todos) return false;
+                const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(texto);
+            });
+
+            if (coinciden.length !== 1) {
+                this.logger.warn(`Anuncio sin proyecto claro: source_id=${ref.source_id ?? '-'} headline="${ref.headline ?? ''}" (agrégalo a bot_anuncio_proyecto)`);
+                return undefined; // ARIA preguntará el proyecto
+            }
+            return String(coinciden[0].nombre).trim();
+        } catch (e: any) {
+            this.logger.warn(`proyectoDelAnuncio falló: ${e?.message}`);
+            return undefined;
         }
     }
 
     // ───────────────────────── resumen (solo se guarda, no se muestra) ─────────────────────────
 
-    /**
-     * Genera el resumen con IA y lo guarda en bot_lead_resumen, anclado a cada lead creado
-     * (o a su reservación si todavía no hay lead). No se imprime ni se expone en ningún endpoint.
-     */
-    private async guardarResumenBot(telefono: string, r: RespuestaBot, d: Derivacion) {
+    /** Ficha con IA de la conversación (si la IA falla, BotService devuelve una ficha básica: nunca queda vacía) */
+    private async generarResumen(r: RespuestaBot): Promise<string> {
+        const resultado = r.accion === 'derivar' ? 'COMPLETO' : 'INCOMPLETO';
         try {
-            const resumen = await this.bot.resumirConversacion(r.historial ?? [], r.datos);
-            if (!resumen) return;
-
-            const resultado = r.accion === 'derivar' ? 'COMPLETO' : 'INCOMPLETO';
-
-            for (const idLead of d.leadIds) {
-                await this.bot.guardarResumen({ telefono, resultado, resumen, datos: r.datos, idLead });
-            }
-            for (const idReservacion of d.reservaIds) {
-                await this.bot.guardarResumen({ telefono, resultado, resumen, datos: r.datos, idReservacion });
-            }
+            return await this.bot.resumirConversacion(r.historial ?? [], r.datos, resultado);
         } catch (e: any) {
-            this.logger.error(`No se pudo guardar el resumen (${telefono}): ${e?.message}`);
+            this.logger.error(`No se pudo generar el resumen: ${e?.message}`);
+            return '';
+        }
+    }
+
+    /**
+     * Guarda la ficha en bot_lead_resumen, anclada a cada lead creado y/o a su reservación
+     * (fuera de horario, sin asesor, error del CRM...). Si no hubo ni lead ni reservación, se guarda sin ancla.
+     * Cada guardado es independiente: si uno falla, los demás se intentan igual y el error queda en el log.
+     */
+    private async guardarResumenBot(telefono: string, r: RespuestaBot, d: Derivacion, resumen: string) {
+        if (!resumen) return;
+        const resultado = r.accion === 'derivar' ? 'COMPLETO' : 'INCOMPLETO';
+
+        const anclas: { idLead?: string; idReservacion?: number }[] = [
+            ...d.leadIds.map((idLead) => ({ idLead })),
+            ...d.reservaIds.map((idReservacion) => ({ idReservacion })),
+        ];
+        if (!anclas.length) anclas.push({});
+
+        for (const ancla of anclas) {
+            try {
+                await this.bot.guardarResumen({ telefono, resultado, resumen, datos: r.datos, ...ancla });
+            } catch (e: any) {
+                this.logger.error(
+                    `No se pudo guardar el resumen (${telefono}, ${JSON.stringify(ancla)}): ${e?.message}`,
+                    e?.stack,
+                );
+            }
         }
     }
 
@@ -300,11 +474,26 @@ export class BotWaService {
     /**
      * Plantilla de WhatsApp para iniciar la conversación con un lead de formulario de Meta
      * (el cliente no escribió primero, así que solo se puede con una plantilla aprobada).
+     * Si `videoUrl` viene, se usa como encabezado de video (la plantilla debe tener encabezado de video).
      * Lanza error si Meta la rechaza.
      */
-    async enviarPlantilla(to: string, plantilla: string, idioma: string, parametros: string[]): Promise<void> {
+    async enviarPlantilla(
+        to: string,
+        plantilla: string,
+        idioma: string,
+        parametros: string[],
+        videoUrl?: string,
+    ): Promise<void> {
         const phoneId = this.botPhoneId;
         if (!phoneId) throw new Error('Falta WA_BOT_PHONE_NUMBER_ID en el .env');
+
+        const components: any[] = [];
+        if (videoUrl) {
+            components.push({ type: 'header', parameters: [{ type: 'video', video: { link: videoUrl } }] });
+        }
+        if (parametros.length) {
+            components.push({ type: 'body', parameters: parametros.map((text) => ({ type: 'text', text })) });
+        }
 
         try {
             await axios.post(
@@ -317,9 +506,7 @@ export class BotWaService {
                     template: {
                         name: plantilla,
                         language: { code: idioma },
-                        components: parametros.length
-                            ? [{ type: 'body', parameters: parametros.map((text) => ({ type: 'text', text })) }]
-                            : [],
+                        components,
                     },
                 },
                 { headers: this.headers, timeout: 20000 },
@@ -363,7 +550,7 @@ export class BotWaService {
      * en bot_reservaciones para derivarlo manualmente después. NO se envía saludo del asesor: él escribe por su cuenta.
      * Devuelve las líneas de log y los ids de leads / reservaciones creados (para anclar el resumen).
      */
-    private async derivar(idWhatsapp: string, r: RespuestaBot): Promise<Derivacion> {
+    private async derivar(idWhatsapp: string, r: RespuestaBot, resumen = ''): Promise<Derivacion> {
         const payloads: LeadPayload[] = r.lead_payloads ?? [];
         const resultados: string[] = [];
         const leadIds: string[] = [];
@@ -372,7 +559,7 @@ export class BotWaService {
 
         // Los leads de formulario de Meta pueden tener su propia fuente en el CRM
         const idFuente = Number(
-            r.datos?.origen === 'formulario'
+            esOrigenFormulario(r.datos?.origen)
                 ? process.env.BOT_ID_FUENTE_FORMULARIO || process.env.BOT_ID_FUENTE
                 : process.env.BOT_ID_FUENTE,
         );
@@ -384,7 +571,7 @@ export class BotWaService {
 
         const guardar = async (p: LeadPayload, motivo: string, etiqueta: string) => {
             try {
-                const idRes = await this.bot.guardarReservacion(idWhatsapp, p, r.datos, r.historial ?? [], motivo, r.accion);
+                const idRes = await this.bot.guardarReservacion(idWhatsapp, p, r.datos, r.historial ?? [], motivo, r.accion, resumen || null);
                 if (idRes) reservaIds.push(idRes);
                 this.logger.log(`bot_reservaciones (${etiqueta}) <- ${motivo}`);
                 resultados.push(`${etiqueta}: guardado en bot_reservaciones (${motivo})`);
@@ -454,5 +641,208 @@ export class BotWaService {
         }
 
         return { lineas: resultados, leadIds, reservaIds };
+    }
+
+    // ───────────────────────── derivar las reservaciones (leads de la noche) ─────────────────────────
+
+    private derivandoReservas = false;
+
+    /** Teléfono de 9 dígitos para el CRM: el de la reservación o, si no, el de WhatsApp */
+    private telefonoReserva(row: any): string {
+        for (const c of [row.telefono, row.id_whatsapp]) {
+            const d = String(c ?? '').replace(/\D/g, '');
+            if (this.esTelefono(d)) return d.slice(-9);
+        }
+        return '';
+    }
+
+    /**
+     * Deriva al CRM las reservaciones PENDIENTES (leads que llegaron fuera de horario, sin asesor, etc.)
+     * con fn_crear_lead_v8, en el orden en que llegaron. Estados de bot_reservaciones:
+     *   PENDIENTE  -> espera ser derivada            DERIVANDO -> en proceso (evita duplicados)
+     *   DERIVADO   -> ya tiene lead en el CRM        REVISAR   -> falta teléfono/proyecto o asesor inválido: corregir a mano
+     *   ERROR      -> falló 3 veces                  (para reintentar: estado = 'PENDIENTE', intentos = 0)
+     * Si no hay asesores activos se detiene y deja el resto PENDIENTE. Al derivar, el resumen
+     * guardado de cada reservación se ancla al lead creado.
+     */
+    async derivarReservaciones(opts: { ids?: number[]; limite?: number } = {}) {
+        if (this.derivandoReservas) throw new Error('Ya hay una derivación de reservaciones en curso');
+
+        const idFuenteBase = Number(process.env.BOT_ID_FUENTE);
+        const idFuenteForm = Number(process.env.BOT_ID_FUENTE_FORMULARIO || process.env.BOT_ID_FUENTE);
+        const usuario = Number(process.env.BOT_USUARIO_CREACION);
+        if (!idFuenteBase || !usuario) throw new Error('Faltan BOT_ID_FUENTE o BOT_USUARIO_CREACION en el .env');
+
+        this.derivandoReservas = true;
+        const informe = {
+            revisadas: 0,
+            derivadas: 0,
+            pendientes: 0,
+            revisar: 0,
+            errores: 0,
+            sinAsesores: false,
+            detalle: [] as string[],
+        };
+
+        try {
+            const limite = Math.min(Math.max(Number(opts.limite) || 200, 1), 1000);
+            const filtrar = !!opts.ids?.length;
+            const candidatas: { id: string }[] = await this.dataSource.query(
+                `SELECT id FROM bot_reservaciones
+                  WHERE estado = 'PENDIENTE' ${filtrar ? 'AND id = ANY($2::bigint[])' : ''}
+                  ORDER BY fecha_creacion, id
+                  LIMIT $1`,
+                filtrar ? [limite, opts.ids] : [limite],
+            );
+
+            for (const { id } of candidatas) {
+                // Se "reserva" la fila: si otro proceso ya la tomó, no se devuelve nada
+                const tomadas = await this.dataSource.query(
+                    `WITH t AS (
+                        UPDATE bot_reservaciones SET estado = 'DERIVANDO'
+                         WHERE id = $1 AND estado = 'PENDIENTE' RETURNING *
+                     ) SELECT * FROM t`,
+                    [id],
+                );
+                const row = tomadas[0];
+                if (!row) continue;
+                informe.revisadas++;
+
+                const etiqueta = `#${row.id} ${row.proyecto_nombre ?? 'sin proyecto'} - ${[row.nombres, row.apellidos].filter(Boolean).join(' ') || row.id_whatsapp}`;
+
+                const fijar = (
+                    estado: string,
+                    error: string | null,
+                    extra: { idLead?: string; accionCrm?: string; sumarIntento?: boolean } = {},
+                ) =>
+                    this.dataSource.query(
+                        `UPDATE bot_reservaciones
+                            SET estado = $2::varchar,
+                                error = $3::text,
+                                id_lead = COALESCE($4::bigint, id_lead),
+                                accion_crm = COALESCE($5::varchar, accion_crm),
+                                intentos = intentos + $6::int,
+                                fecha_derivacion = CASE WHEN $7::boolean THEN timezone('America/Lima', now()) ELSE fecha_derivacion END
+                          WHERE id = $1`,
+                        [row.id, estado, error, extra.idLead ?? null, extra.accionCrm ?? null, extra.sumarIntento ? 1 : 0, estado === 'DERIVADO'],
+                    );
+
+                const telefono = this.telefonoReserva(row);
+                if (!telefono) {
+                    await fijar('REVISAR', 'SIN_TELEFONO');
+                    informe.revisar++;
+                    informe.detalle.push(`${etiqueta}: REVISAR (sin teléfono)`);
+                    continue;
+                }
+                if (!row.id_proyecto) {
+                    await fijar('REVISAR', 'SIN_PROYECTO');
+                    informe.revisar++;
+                    informe.detalle.push(`${etiqueta}: REVISAR (sin proyecto)`);
+                    continue;
+                }
+
+                try {
+                    const res = await this.crearLeadCRM({
+                        idAsesor: this.idAsesorBot,
+                        idProyecto: Number(row.id_proyecto),
+                        nombre: [row.nombres, row.apellidos].filter(Boolean).join(' ').trim() || 'Cliente WhatsApp',
+                        dni: row.numero_documento ?? null,
+                        telefono,
+                        idFuente: esOrigenFormulario(row.datos?.origen) ? idFuenteForm : idFuenteBase,
+                        usuario,
+                    });
+                    if (!res) throw new Error('fn_crear_lead_v8 no devolvió resultado');
+
+                    if (res.accion === 'SIN_ASESOR_ACTIVO') {
+                        await fijar('PENDIENTE', res.accion);
+                        informe.pendientes++;
+                        informe.sinAsesores = true;
+                        informe.detalle.push(`${etiqueta}: sin asesores activos, se detiene la derivación`);
+                        break;
+                    }
+
+                    if (ACCIONES_SIN_LEAD.includes(res.accion) || (!res.id_lead && res.accion !== 'ALERTA')) {
+                        const revisar = res.accion === 'ASESOR_INVALIDO';
+                        await fijar(revisar ? 'REVISAR' : 'PENDIENTE', res.accion);
+                        if (revisar) informe.revisar++; else informe.pendientes++;
+                        informe.detalle.push(`${etiqueta}: ${res.accion}`);
+                        continue;
+                    }
+
+                    const idLead = String(res.id_lead);
+                    await fijar('DERIVADO', null, { idLead, accionCrm: res.accion });
+                    await this.anclarResumenReserva(row, idLead);
+                    informe.derivadas++;
+                    informe.detalle.push(`${etiqueta}: ${res.accion} (lead ${idLead}, asesor ${res.id_asesor ?? '-'})`);
+                } catch (e: any) {
+                    const intentos = Number(row.intentos ?? 0) + 1;
+                    const agotada = intentos >= 3;
+                    await fijar(agotada ? 'ERROR' : 'PENDIENTE', String(e?.message ?? e).slice(0, 500), { sumarIntento: true });
+                    if (agotada) informe.errores++; else informe.pendientes++;
+                    informe.detalle.push(`${etiqueta}: ${agotada ? 'ERROR' : 'falló, se reintentará'} (${e?.message})`);
+                    this.logger.error(`derivarReservaciones ${etiqueta}: ${e?.message}`, e?.stack);
+                }
+            }
+        } finally {
+            this.derivandoReservas = false;
+        }
+
+        this.logger.log(
+            `Reservaciones: ${informe.derivadas} derivadas, ${informe.pendientes} pendientes, ${informe.revisar} por revisar, ${informe.errores} con error`,
+        );
+        return informe;
+    }
+
+    /** Ancla al lead creado el resumen que ya tenía la reservación (o lo crea si solo estaba en bot_reservaciones.resumen) */
+    private async anclarResumenReserva(row: any, idLead: string) {
+        try {
+            const existentes = await this.dataSource.query(
+                `SELECT count(*)::int AS n FROM bot_lead_resumen WHERE id_reservacion = $1`,
+                [row.id],
+            );
+            if (Number(existentes[0]?.n) > 0) {
+                await this.dataSource.query(
+                    `UPDATE bot_lead_resumen SET id_lead = $1 WHERE id_reservacion = $2 AND id_lead IS NULL`,
+                    [idLead, row.id],
+                );
+            } else if (row.resumen) {
+                await this.bot.guardarResumen({
+                    telefono: String(row.id_whatsapp),
+                    resultado: row.accion === 'derivar' ? 'COMPLETO' : 'INCOMPLETO',
+                    resumen: row.resumen,
+                    datos: row.datos ?? {},
+                    idLead,
+                    idReservacion: Number(row.id),
+                });
+            }
+        } catch (e: any) {
+            this.logger.error(`No se pudo anclar el resumen de la reservación ${row.id} al lead ${idLead}: ${e?.message}`);
+        }
+    }
+
+    /** Lista reservaciones por estado (PENDIENTE | DERIVADO | REVISAR | ERROR | DERIVANDO) */
+    async listarReservaciones(estado = 'PENDIENTE', limite = 100) {
+        const n = Math.min(Math.max(Number(limite) || 100, 1), 500);
+        return this.dataSource.query(
+            `SELECT id, id_whatsapp, telefono, nombres, apellidos, numero_documento, id_proyecto, proyecto_nombre,
+                    motivo, estado, id_lead, accion_crm, intentos, error, resumen, fecha_creacion, fecha_derivacion
+               FROM bot_reservaciones
+              WHERE estado = $1
+              ORDER BY fecha_creacion, id
+              LIMIT $2`,
+            [String(estado).toUpperCase(), n],
+        );
+    }
+
+    /** Devuelve una reservación REVISAR / ERROR a PENDIENTE (después de corregirla) */
+    async reabrirReservacion(id: number): Promise<boolean> {
+        const rows = await this.dataSource.query(
+            `WITH t AS (
+                UPDATE bot_reservaciones SET estado = 'PENDIENTE', intentos = 0, error = NULL
+                 WHERE id = $1 AND estado IN ('REVISAR', 'ERROR') RETURNING id
+             ) SELECT id FROM t`,
+            [id],
+        );
+        return rows.length > 0;
     }
 }

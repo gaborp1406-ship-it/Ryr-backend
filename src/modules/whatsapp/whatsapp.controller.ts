@@ -37,6 +37,19 @@ export class WhatsappController {
         private readonly campanias: CampaniaMasivaService,
     ) { }
 
+    /**
+     * Id del trabajador logueado. El front lo manda en la cabecera `x-id-trabajador`
+     * (authStore.idEmploye). Cuando tu JWT lleve el id del trabajador, cámbialo aquí
+     * por req.user.<campo> y deja de confiar en la cabecera.
+     */
+    private trabajador(idTrabajador?: string): number {
+        const id = Number(idTrabajador);
+        if (!Number.isInteger(id) || id <= 0) {
+            throw new BadRequestException('Falta el trabajador (cabecera x-id-trabajador)');
+        }
+        return id;
+    }
+
     // ───────────── WEBHOOK (público: NO le pongas guard de autenticación) ─────────────
 
     /** Meta llama a este endpoint una sola vez al configurar el webhook */
@@ -82,53 +95,71 @@ export class WhatsappController {
         return 'EVENT_RECEIVED';
     }
 
-    /** Verifica que el request realmente venga de Meta (requiere WA_APP_SECRET) */
+    /** Verifica que el request venga de Meta: vale la firma de CUALQUIERA de las apps configuradas */
     private validarFirma(rawBody: Buffer | undefined, firma?: string) {
-        const secret = process.env.WA_APP_SECRET;
-        if (!secret) return; // si no lo configuras, no valida (útil solo en desarrollo)
+        const secretos = [
+            process.env.WA_APP_SECRET,          // app de asesores
+            process.env.META_APP_SECRET,        // R & R BOTS
+            process.env.WA_APP_SECRET_IMPULSA,  // app nueva de Impulsa
+        ]
+            .map((s) => (s ?? '').trim())
+            .filter(Boolean);
+
+        if (!secretos.length) return; // sin secretos configurados no valida (solo desarrollo)
         if (!rawBody || !firma) throw new ForbiddenException('Firma ausente');
 
-        const esperada = 'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex');
-        const a = Buffer.from(firma);
-        const b = Buffer.from(esperada);
-        if (a.length !== b.length || !timingSafeEqual(a, b)) {
-            throw new ForbiddenException('Firma inválida');
-        }
+        const recibida = Buffer.from(firma);
+        const valida = secretos.some((secret) => {
+            const esperada = Buffer.from(
+                'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex'),
+            );
+            return esperada.length === recibida.length && timingSafeEqual(esperada, recibida);
+        });
+
+        if (!valida) throw new ForbiddenException('Firma inválida');
     }
 
     // ───────────── CHAT DENTRO DEL LEAD (protégelos con tu guard/JWT) ─────────────
-    // El front sigue enviando el id del lead; el service lo resuelve a su cliente y a su asesor.
+    // El front manda el id del lead y la cabecera x-id-trabajador.
+    // Cada trabajador ve y envía SOLO por su propio número.
 
-    /** Conversación completa del cliente del lead + si la ventana de 24h está abierta */
+    /** Conversación del cliente del lead por el número del trabajador + si la ventana de 24h está abierta */
     @Get('leads/:idLead/mensajes')
     obtenerConversacion(
         @Param('idLead', ParseIntPipe) idLead: number,
+        @Headers('x-id-trabajador') idTrabajador: string,
         @Query('limite') limite?: string,
     ) {
-        return this.whatsappService.obtenerConversacion(idLead, limite ? Number(limite) : 200);
+        return this.whatsappService.obtenerConversacion(
+            idLead, this.trabajador(idTrabajador), limite ? Number(limite) : 200,
+        );
     }
 
-    /** El asesor escribe desde el CRM */
+    /** El asesor escribe desde el CRM (sale por SU número) */
     @Post('leads/:idLead/mensajes')
     enviarTexto(
         @Param('idLead', ParseIntPipe) idLead: number,
+        @Headers('x-id-trabajador') idTrabajador: string,
         @Body('texto') texto: string,
         @Req() req: any,
     ) {
         const usuario = req.user?.id; // <- ajusta a cómo guardas el usuario en tu JWT
-        return this.whatsappService.enviarTexto(idLead, texto, usuario);
+        return this.whatsappService.enviarTexto(idLead, this.trabajador(idTrabajador), texto, usuario);
     }
 
     /**
-     * Plantillas aprobadas del WABA del asesor del lead (sin los saludos).
+     * Plantillas aprobadas del WABA del trabajador logueado (sin los saludos).
      * ?refrescar=1 ignora la caché.
      */
     @Get('leads/:idLead/plantillas')
     listarPlantillas(
         @Param('idLead', ParseIntPipe) idLead: number,
+        @Headers('x-id-trabajador') idTrabajador: string,
         @Query('refrescar') refrescar?: string,
     ) {
-        return this.whatsappService.listarPlantillas(idLead, refrescar === '1' || refrescar === 'true');
+        return this.whatsappService.listarPlantillas(
+            idLead, this.trabajador(idTrabajador), refrescar === '1' || refrescar === 'true',
+        );
     }
 
     /**
@@ -138,13 +169,14 @@ export class WhatsappController {
     @Post('leads/:idLead/plantilla')
     enviarPlantilla(
         @Param('idLead', ParseIntPipe) idLead: number,
+        @Headers('x-id-trabajador') idTrabajador: string,
         @Body() dto: { nombre: string; idioma?: string; parametros?: string[] },
         @Req() req: any,
     ) {
         if (!dto?.nombre) throw new BadRequestException('Falta el nombre de la plantilla');
         const usuario = req.user?.id;
         return this.whatsappService.enviarPlantilla(
-            idLead, dto.nombre, dto.idioma ?? 'es', dto.parametros ?? [], usuario,
+            idLead, this.trabajador(idTrabajador), dto.nombre, dto.idioma ?? 'es', dto.parametros ?? [], usuario,
         );
     }
 
@@ -152,10 +184,11 @@ export class WhatsappController {
     @Post('leads/:idLead/saludo')
     enviarSaludo(
         @Param('idLead', ParseIntPipe) idLead: number,
+        @Headers('x-id-trabajador') idTrabajador: string,
         @Req() req: any,
     ) {
         const usuario = req.user?.id;
-        return this.whatsappService.enviarSaludo(idLead, usuario);
+        return this.whatsappService.enviarSaludo(idLead, this.trabajador(idTrabajador), usuario);
     }
 
     /** Envía una imagen, video o documento en medio del chat (multipart: campo "archivo" + "caption" opcional) */
@@ -163,6 +196,7 @@ export class WhatsappController {
     @UseInterceptors(FileInterceptor('archivo', { limits: { fileSize: 25 * 1024 * 1024 } }))
     enviarArchivo(
         @Param('idLead', ParseIntPipe) idLead: number,
+        @Headers('x-id-trabajador') idTrabajador: string,
         @UploadedFile() archivo: ArchivoSubido,
         @Body('caption') caption: string,
         @Req() req: any,
@@ -175,7 +209,9 @@ export class WhatsappController {
             : Buffer.from(archivo.originalname, 'latin1').toString('utf8');
 
         const usuario = req.user?.id;
-        return this.whatsappService.enviarArchivo(idLead, { ...archivo, originalname: nombre }, caption, usuario);
+        return this.whatsappService.enviarArchivo(
+            idLead, this.trabajador(idTrabajador), { ...archivo, originalname: nombre }, caption, usuario,
+        );
     }
 
     /** Devuelve el archivo de un mensaje para mostrarlo o descargarlo en el chat */
