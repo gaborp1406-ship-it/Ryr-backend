@@ -80,6 +80,8 @@ export class LeadService {
     }
 
   }
+
+  
   async listarleadsdiarios(id_trabajador: number) {
     try {
       const result =

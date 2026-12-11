@@ -11,6 +11,9 @@ import { randomBytes } from 'crypto';
 import { createReadStream, promises as fs } from 'fs';
 import { basename, extname, join } from 'path';
 import { DataSource } from 'typeorm';
+import { Inject, InternalServerErrorException } from '@nestjs/common';
+import { SupabaseClient } from '@supabase/supabase-js';
+import { Readable } from 'stream';
 
 /** Archivo recibido por multer (memoria) */
 export interface ArchivoSubido {
@@ -101,6 +104,8 @@ export class WhatsappService {
     private readonly CACHE_PLANTILLAS_MS = 60_000;
 
     constructor(
+        @Inject('SUPABASE_CLIENT')
+        private readonly supabase: SupabaseClient,
         private readonly dataSource: DataSource,
     ) { }
 
@@ -530,7 +535,13 @@ export class WhatsappService {
 
         const ctx = await this.obtenerContexto(idLead, idTrabajador);
         const texto = (caption ?? '').trim();
-        const ruta = await this.guardarArchivo(archivo.buffer, archivo.originalname);
+        const ruta = await this.guardarArchivo(
+            archivo.buffer,
+            archivo.originalname,
+            idTrabajador,
+            idLead,
+            archivo.mimetype,
+        );
         const media: MediaGuardada = { ruta, mime: archivo.mimetype, nombre: archivo.originalname };
 
         let wamid: string;
@@ -601,36 +612,88 @@ export class WhatsappService {
         return process.env.WA_MEDIA_DIR || join(process.cwd(), 'storage', 'whatsapp');
     }
 
-    /** Guarda el archivo en disco con un nombre generado y devuelve ese nombre */
-    private async guardarArchivo(buffer: Buffer, nombreOriginal: string): Promise<string> {
-        await fs.mkdir(this.dirMedia, { recursive: true });
-        const ext = extname(nombreOriginal || '').toLowerCase().replace(/[^.a-z0-9]/g, '');
-        const nombre = `${Date.now()}-${randomBytes(6).toString('hex')}${ext}`;
-        await fs.writeFile(join(this.dirMedia, nombre), buffer);
-        return nombre;
+
+
+    private async guardarArchivo(
+        buffer: Buffer,
+        nombreOriginal: string,
+        idTrabajador: number | string,
+        idLead: number | string,
+        mime: string,
+    ): Promise<string> {
+        const extension = extname(nombreOriginal || '')
+            .toLowerCase()
+            .replace(/[^.a-z0-9]/g, '') || '.bin';
+
+        const nombre = `${Date.now()}-${randomBytes(8).toString('hex')}${extension}`;
+
+        const ruta = `trabajadores/${idTrabajador}/leads/${idLead}/${nombre}`;
+
+        const { error } = await this.supabase.storage
+            .from('wsp_archivos')
+            .upload(ruta, buffer, {
+                contentType: mime,
+                upsert: false,
+                cacheControl: '3600',
+            });
+
+        if (error) {
+            this.logger.error(
+                `Error subiendo archivo a Supabase: ${error.message}`,
+                error.stack,
+            );
+
+            throw new InternalServerErrorException(
+                `No se pudo almacenar el archivo multimedia: ${error.message}`,
+            );
+        }
+
+        this.logger.log(`Archivo almacenado en Supabase: ${ruta}`);
+
+        // Guardamos la ruta del objeto, no una URL pública.
+        return ruta;
     }
 
-    /** Para que el front muestre o descargue el archivo de un mensaje */
+    /**
+     * Recupera un archivo privado desde Supabase Storage.
+     */
     async obtenerArchivo(idMensaje: number) {
         const rows = await this.dataSource.query(
-            `SELECT media_ruta, media_mime, media_nombre FROM com_lead_mensajes WHERE id = $1`,
+            `SELECT media_ruta, media_mime, media_nombre
+           FROM com_lead_mensajes
+          WHERE id = $1`,
             [idMensaje],
         );
-        const m = rows[0];
-        if (!m?.media_ruta) throw new NotFoundException('Archivo no encontrado');
 
-        const ruta = join(this.dirMedia, basename(m.media_ruta)); // basename evita rutas fuera de la carpeta
-        try {
-            await fs.access(ruta);
-        } catch {
-            throw new NotFoundException('El archivo ya no está en el servidor');
+        const m = rows[0];
+
+        if (!m?.media_ruta) {
+            throw new NotFoundException('Archivo no encontrado');
         }
+
+        const { data, error } = await this.supabase.storage
+            .from('wsp_archivos')
+            .download(m.media_ruta);
+
+        if (error || !data) {
+            this.logger.error(
+                `Error descargando archivo de Supabase: ${error?.message}`,
+            );
+
+            throw new NotFoundException(
+                'No se pudo recuperar el archivo multimedia',
+            );
+        }
+
+        const buffer = Buffer.from(await data.arrayBuffer());
+
         return {
-            stream: createReadStream(ruta),
-            mime: m.media_mime || 'application/octet-stream',
-            nombre: m.media_nombre || m.media_ruta,
+            stream: Readable.from([buffer]),
+            mime: m.media_mime || data.type || 'application/octet-stream',
+            nombre: m.media_nombre || 'archivo',
         };
     }
+
 
     // ───────────────────── conversación del trabajador con el CLIENTE ─────────────────────
 
@@ -768,8 +831,19 @@ export class WhatsappService {
             try {
                 const { buffer, mime } = await this.descargarMediaEntrante(info.id);
                 const nombre = info?.filename || `${tipo}${EXT_POR_MIME[mime] ?? ''}`;
-                const ruta = await this.guardarArchivo(buffer, nombre);
-                media = { ruta, mime, nombre };
+                const ruta = await this.guardarArchivo(
+                    buffer,
+                    nombre,
+                    numero.id_trabajador,
+                    idLead,
+                    mime,
+                );
+
+                media = {
+                    ruta,
+                    mime,
+                    nombre,
+                };
             } catch (e: any) {
                 this.logger.error(`No se pudo descargar el archivo entrante: ${e.message}`);
                 texto = texto || `[${tipo}]`;
