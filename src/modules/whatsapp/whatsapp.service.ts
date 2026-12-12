@@ -14,6 +14,7 @@ import { DataSource } from 'typeorm';
 import { Inject, InternalServerErrorException } from '@nestjs/common';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { Readable } from 'stream';
+import { NotificacionesService } from '../notificaciones/notificaciones.service';
 
 /** Archivo recibido por multer (memoria) */
 export interface ArchivoSubido {
@@ -107,6 +108,7 @@ export class WhatsappService {
         @Inject('SUPABASE_CLIENT')
         private readonly supabase: SupabaseClient,
         private readonly dataSource: DataSource,
+        private readonly notificaciones: NotificacionesService,
     ) { }
 
     // ───────────────────────── helpers ─────────────────────────
@@ -697,45 +699,47 @@ export class WhatsappService {
 
     // ───────────────────── conversación del trabajador con el CLIENTE ─────────────────────
 
-    /**
-     * Conversación del cliente del lead, pero SOLO la que pasó por el número del
-     * trabajador logueado. Así cada asesor ve su propio chat con el cliente.
-     * La ventana de 24 h también se calcula con su número (WhatsApp la cuenta por número de negocio).
-     */
-    async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
-        const mensajes = await this.dataSource.query(
-            `SELECT * FROM (
-                SELECT m.id, m.direccion, m.tipo, m.contenido, m.estado, m.error, m.fecha_creacion,
-                       m.media_mime, m.media_nombre, m.media_url,
-                       (m.media_ruta IS NOT NULL) AS tiene_archivo
-                  FROM com_lead_mensajes m
-                 WHERE m.id_cliente = (SELECT id_cliente FROM com_leads WHERE id = $1)
-                   AND m.id_numero_salida IN (
-                         SELECT n.id FROM trabajador_numero_salida n
-                          WHERE n.id_trabajador = $2 AND n.activo = true)
-              ORDER BY m.fecha_creacion DESC, m.id DESC
-                 LIMIT $3
-             ) t ORDER BY fecha_creacion ASC, id ASC`,
-            [idLead, idTrabajador, limite],
-        );
+async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
+    const { idTrabajadorChat, soloLectura, asesor } = await this.resolverChat(idLead, idTrabajador);
 
-        const ventana = await this.dataSource.query(
-            `SELECT COALESCE(
-                MAX(m.fecha_creacion) > timezone('America/Lima', now()) - interval '24 hours',
-                false) AS abierta
-               FROM com_leads l
-               JOIN trabajador_numero_salida n
-                 ON n.id_trabajador = $2 AND n.activo = true
-          LEFT JOIN com_lead_mensajes m
-                 ON m.id_cliente = l.id_cliente
-                AND m.direccion = 'ENTRANTE'
-                AND m.id_numero_salida = n.id
-              WHERE l.id = $1`,
-            [idLead, idTrabajador],
-        );
+    const mensajes = await this.dataSource.query(
+        `SELECT * FROM (
+            SELECT m.id, m.direccion, m.tipo, m.contenido, m.estado, m.error, m.fecha_creacion,
+                   m.media_mime, m.media_nombre, m.media_url,
+                   (m.media_ruta IS NOT NULL) AS tiene_archivo
+              FROM com_lead_mensajes m
+             WHERE m.id_cliente = (SELECT id_cliente FROM com_leads WHERE id = $1)
+               AND m.id_numero_salida IN (
+                     SELECT n.id FROM trabajador_numero_salida n
+                      WHERE n.id_trabajador = $2 AND n.activo = true)
+          ORDER BY m.fecha_creacion DESC, m.id DESC
+             LIMIT $3
+         ) t ORDER BY fecha_creacion ASC, id ASC`,
+        [idLead, idTrabajadorChat, limite],
+    );
 
-        return { ventana_abierta: ventana[0]?.abierta ?? false, mensajes };
-    }
+    const ventana = await this.dataSource.query(
+        `SELECT COALESCE(
+            MAX(m.fecha_creacion) > timezone('America/Lima', now()) - interval '24 hours',
+            false) AS abierta
+           FROM com_leads l
+           JOIN trabajador_numero_salida n
+             ON n.id_trabajador = $2 AND n.activo = true
+      LEFT JOIN com_lead_mensajes m
+             ON m.id_cliente = l.id_cliente
+            AND m.direccion = 'ENTRANTE'
+            AND m.id_numero_salida = n.id
+          WHERE l.id = $1`,
+        [idLead, idTrabajadorChat],
+    );
+
+    return {
+        ventana_abierta: ventana[0]?.abierta ?? false,
+        solo_lectura: soloLectura,
+        asesor,
+        mensajes,
+    };
+}
 
     // ───────────────────── webhook (Meta -> CRM) ─────────────────────
 
@@ -776,7 +780,42 @@ export class WhatsappService {
             }
         }
     }
+    /** Roles que pueden ver las conversaciones de otros asesores:
+     *  2 = Administrador, 3 = Supervisor, 5 = Jefe Ventas, 6 = Gerente */
+    private readonly ROLES_SUPERVISOR = [2, 3, 5, 6];
 
+    private async esSupervisor(idTrabajador: number): Promise<boolean> {
+        const rows = await this.dataSource.query(
+            `SELECT 1
+           FROM per_trabajador t
+           JOIN seg_usuario_rol ur ON ur.idusuario = t."idUsuario" AND ur.estado = 1
+           JOIN seg_rol r ON r.id = ur.idrol AND r.estado = 1
+          WHERE t.id = $1
+            AND ur.idrol = ANY($2::int[])
+          LIMIT 1`,
+            [idTrabajador, this.ROLES_SUPERVISOR],
+        );
+        return rows.length > 0;
+    }
+
+
+    private async resolverChat(idLead: number, idTrabajador: number) {
+    const rows = await this.dataSource.query(
+        `SELECT l.id_asesor, t.nombre_abrev AS asesor
+           FROM com_leads l
+      LEFT JOIN per_trabajador t ON t.id = l.id_asesor
+          WHERE l.id = $1`,
+        [idLead],
+    );
+    const lead = rows[0];
+    if (!lead) throw new NotFoundException('Lead no encontrado');
+
+    const idAsesor = Number(lead.id_asesor);
+    if (idAsesor && idAsesor !== idTrabajador && (await this.esSupervisor(idTrabajador))) {
+        return { idTrabajadorChat: idAsesor, soloLectura: true, asesor: lead.asesor as string | null };
+    }
+    return { idTrabajadorChat: idTrabajador, soloLectura: false, asesor: null };
+}
     private extraerContenido(msg: any): { tipo: string; contenido: string } {
         const tipo = msg.type;
         switch (tipo) {
@@ -850,7 +889,7 @@ export class WhatsappService {
             }
         }
 
-        await this.guardarMensaje({
+        const guardado = await this.guardarMensaje({
             idCliente,
             idLead,
             idNumeroSalida: numero.id,
@@ -861,7 +900,49 @@ export class WhatsappService {
             estado: 'RECIBIDO',
             media,
         });
+
+        // Si es un duplicado (ON CONFLICT DO NOTHING) no devuelve fila: no se notifica
+        if (guardado) {
+            await this.notificarRespuesta(numero.id_trabajador, idLead, idCliente, texto || `[${tipo}]`);
+        }
+
     }
+    /** Evita una notificación por cada mensaje si el cliente escribe varios seguidos */
+    private ultimaNotif = new Map<number, number>();
+    private readonly NOTIF_COOLDOWN_MS = 2 * 60_000;
+
+    private async notificarRespuesta(
+        idAsesor: number | string,
+        idLead: number | string,
+        idCliente: number | string,
+        texto: string,
+    ) {
+        try {
+            const lead = Number(idLead);
+            const ultima = this.ultimaNotif.get(lead) ?? 0;
+            if (Date.now() - ultima < this.NOTIF_COOLDOWN_MS) return;
+            this.ultimaNotif.set(lead, Date.now());
+
+            const rows = await this.dataSource.query(
+                `SELECT nombres FROM com_clientes WHERE id = $1`,
+                [idCliente],
+            );
+            const nombre = rows[0]?.nombres?.trim() || 'Un cliente';
+
+            await this.notificaciones.crearYEmitir({
+                id_asesor: Number(idAsesor),
+                id_lead: lead,
+                tipo: 'WHATSAPP_RESPUESTA',
+                titulo: `${nombre} respondió`,
+                mensaje: texto.length > 80 ? texto.slice(0, 80) + '…' : texto,
+            }); // quita el "as any" cuando coincida con ICrearNotificacion
+        } catch (e: any) {
+            // Una notificación fallida nunca debe romper el webhook
+            this.logger.error(`No se pudo notificar la respuesta: ${e.message}`);
+        }
+    }
+
+
 
     private async buscarOCrearLead(
         idAsesor: number | string,

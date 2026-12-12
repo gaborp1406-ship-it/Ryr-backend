@@ -2,7 +2,6 @@ import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { ICrearNotificacion, INotificacion } from './notificaciones.interface';
 
-// SIN CAMBIOS (lo dejo completo por referencia)
 @Injectable()
 export class NotificacionesRepository {
   constructor(private readonly dataSource: DataSource) { }
@@ -13,7 +12,9 @@ export class NotificacionesRepository {
     INSERT INTO com_notificaciones
       (id_asesor, id_lead, tipo, titulo, mensaje, datos)
     VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-    RETURNING id, id_asesor, id_lead, tipo, titulo, mensaje, leida, fecha_creacion, datos
+    RETURNING id, id_asesor, id_lead, tipo, titulo, mensaje, leida,
+              to_char(fecha_creacion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion,
+              datos
     `,
       [
         data.id_asesor,
@@ -31,10 +32,12 @@ export class NotificacionesRepository {
   async listarPorAsesor(idAsesor: number): Promise<INotificacion[]> {
     return this.dataSource.query(
       `
-    SELECT id, id_asesor, id_lead, tipo, titulo, mensaje, leida, fecha_creacion, datos
+    SELECT id, id_asesor, id_lead, tipo, titulo, mensaje, leida,
+           to_char(fecha_creacion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion,
+           datos
     FROM com_notificaciones
     WHERE id_asesor = $1
-    ORDER BY fecha_creacion DESC
+    ORDER BY com_notificaciones.fecha_creacion DESC
     LIMIT 50
     `,
       [idAsesor],
@@ -68,9 +71,4 @@ export class NotificacionesRepository {
       [idAsesor],
     );
   }
-
-
-
-
-  
 }

@@ -11,6 +11,9 @@ const ACCIONES_SIN_LEAD = ['SIN_ASESOR_ACTIVO', 'PENDIENTE_ASESOR_NO_ACTIVO', 'A
 /** Eventos de WhatsApp que NO son un mensaje del cliente: no se contestan (ni con "solo leo texto") */
 const TIPOS_SIN_RESPUESTA = ['reaction', 'request_welcome', 'system', 'ephemeral', 'sticker'];
 
+/** Aviso automático que Meta manda al abrir el chat desde un formulario/anuncio */
+const AVISO_AUTOMATICO = /complet[eé]\s+el\s+formulario/i;
+
 interface ResultadoLeadCRM {
     id_lead: string | null;
     id_cliente: string | null;
@@ -44,6 +47,8 @@ export class BotWaService {
     private readonly vistos = new Map<string, number>();
     /** Cola por teléfono: si el cliente manda 2 mensajes seguidos, se procesan en orden */
     private readonly colas = new Map<string, Promise<void>>();
+    /** Mensajes que llegan seguidos del mismo cliente: se juntan y se responden una sola vez */
+    private readonly pendientes = new Map<string, { msgs: any[]; timer: NodeJS.Timeout }>();
     /** Estados de entrega recibidos (wamid -> delivered/read/failed), por si llegan antes de esperarlos */
     private readonly estados = new Map<string, string>();
     /** Envíos que esperan su confirmación de entrega (wamid -> resolver) */
@@ -64,6 +69,12 @@ export class BotWaService {
     private get headers() {
         const token = process.env.WA_BOT_TOKEN || process.env.WA_TOKEN;
         return { Authorization: `Bearer ${token}` };
+    }
+
+    /** Espera (ms) para juntar mensajes seguidos del mismo cliente (BOT_ESPERA_MENSAJES_MS, def. 3500) */
+    private get esperaMs(): number {
+        const v = Number(process.env.BOT_ESPERA_MENSAJES_MS ?? 3500);
+        return Number.isFinite(v) && v >= 0 ? v : 3500;
     }
 
     /**
@@ -99,7 +110,7 @@ export class BotWaService {
                     if (!this.esTelefono(id)) {
                         this.logger.log(`Cliente sin teléfono visible (BSUID ${id}); from=${msg?.from ?? '-'} wa_id=${value?.contacts?.[0]?.wa_id ?? '-'}`);
                     }
-                    this.encolar(id, () => this.procesarMensaje(msg, id));
+                    this.acumular(id, msg);
                 }
 
                 // Estados del bot (enviado/entregado/leído/fallido): se usan para esperar a que el video llegue
@@ -108,6 +119,18 @@ export class BotWaService {
                 }
             }
         }
+    }
+
+    /** Junta los mensajes seguidos de un cliente: espera unos segundos sin mensajes nuevos y los procesa como uno solo */
+    private acumular(id: string, msg: any) {
+        const entry = this.pendientes.get(id) ?? { msgs: [], timer: undefined as unknown as NodeJS.Timeout };
+        entry.msgs.push(msg);
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+            this.pendientes.delete(id);
+            this.encolar(id, () => this.procesarLote(entry.msgs, id));
+        }, this.esperaMs);
+        this.pendientes.set(id, entry);
     }
 
     private encolar(clave: string, tarea: () => Promise<void>) {
@@ -185,37 +208,59 @@ export class BotWaService {
 
     // ───────────────────────── flujo ─────────────────────────
 
-    private async procesarMensaje(msg: any, id: string) {
-        if (!msg?.id || this.yaProcesado(msg.id)) return;
-
+    /** Procesa uno o varios mensajes seguidos del mismo cliente como una sola consulta */
+    private async procesarLote(msgs: any[], to: string) {
         const phoneId = this.botPhoneId!;
-        const to = id; // teléfono o BSUID
+        const textos: string[] = [];
+        let referral: any;
+        let msgSinTexto: any;
 
-        // Reacciones, eventos del sistema, bienvenida del anuncio...: no son un mensaje para contestar
-        if (TIPOS_SIN_RESPUESTA.includes(msg.type)) {
-            this.logger.log(`Mensaje tipo "${msg.type}" de ${to}: no requiere respuesta`);
-            return;
+        for (const msg of msgs) {
+            if (!msg?.id || this.yaProcesado(msg.id)) continue;
+
+            // Reacciones, eventos del sistema, bienvenida del anuncio...: no son un mensaje para contestar
+            if (TIPOS_SIN_RESPUESTA.includes(msg.type)) {
+                this.logger.log(`Mensaje tipo "${msg.type}" de ${to}: no requiere respuesta`);
+                continue;
+            }
+
+            this.marcarLeido(phoneId, msg.id); // sin await: no bloquea
+
+            if (msg.referral && !referral) referral = msg.referral;
+
+            const t = this.extraerTexto(msg).trim();
+            if (t) {
+                if (!textos.includes(t)) textos.push(t);
+            } else {
+                // Se deja el tipo en el log para saber qué mandó el cliente (audio, imagen, ubicación...)
+                msgSinTexto = msg;
+                this.logger.warn(`Mensaje tipo "${msg.type}" sin texto de ${to}: ${JSON.stringify(msg).slice(0, 300)}`);
+            }
         }
 
-        this.marcarLeido(phoneId, msg.id); // sin await: no bloquea
-
-        let texto = this.extraerTexto(msg);
-        if (!texto) {
-            // Se deja el tipo en el log para saber qué mandó el cliente (audio, imagen, ubicación...)
-            this.logger.warn(`Mensaje tipo "${msg.type}" sin texto de ${to}: ${JSON.stringify(msg).slice(0, 300)}`);
-            await this.enviar(phoneId, to, {
-                tipo: 'texto',
-               texto: 'Por ahora solo puedo leer mensajes de texto. ¿Podrías escribirlo, por favor?',
-            });
+        if (!textos.length) {
+            if (msgSinTexto) {
+                await this.enviar(phoneId, to, {
+                    tipo: 'texto',
+                    texto: 'Por ahora solo puedo leer mensajes de texto. ¿Podría escribirlo, por favor?',
+                });
+            }
             return;
         }
 
         // Si el cliente llegó desde un anuncio, Meta manda `referral` con el anuncio
-        const proyectoReferido = await this.proyectoDelAnuncio(msg?.referral);
+        const proyectoReferido = await this.proyectoDelAnuncio(referral);
 
         // Formulario de Meta enviado como mensaje: "Completé el formulario... DNI: ... Full name: ..."
-        if (esMensajeFormulario(texto)) {
-            texto = await this.prepararFormularioWa(to, texto, proyectoReferido);
+        const formTexto = textos.find((t) => esMensajeFormulario(t));
+        let texto: string;
+        if (formTexto) {
+            const resto = textos.filter((t) => t !== formTexto && !AVISO_AUTOMATICO.test(t));
+            const preparado = await this.prepararFormularioWa(to, formTexto, proyectoReferido);
+            if (preparado === null) return; // cliente ya atendido: no se responde ni se reinicia nada
+            texto = resto.length ? resto.join('\n') : preparado;
+        } else {
+            texto = textos.join('\n'); // varios mensajes seguidos = una sola consulta
         }
 
         const r: RespuestaBot = await this.bot.procesarMensaje(to, texto, proyectoReferido);
@@ -247,9 +292,17 @@ export class BotWaService {
     /**
      * El formulario llegó como texto: se leen sus datos, se deja la sesión lista y se devuelve el texto
      * con el que el bot debe continuar (así NO vuelve a preguntar nombre, DNI ni teléfono).
+     * Devuelve null si el cliente ya fue atendido hace poco: el aviso tardío/duplicado se ignora
+     * y NO se toca su sesión.
      */
-    private async prepararFormularioWa(to: string, texto: string, proyectoReferido?: string): Promise<string> {
+    private async prepararFormularioWa(to: string, texto: string, proyectoReferido?: string): Promise<string | null> {
         try {
+            // Si ya fue atendido hace poco, el aviso tardío/duplicado de Meta se ignora (NO se borra su sesión)
+            if (await this.bot.clienteAtendidoReciente(to)) {
+                this.logger.log(`Formulario repetido de ${to}: ya fue atendido, se ignora`);
+                return null;
+            }
+
             const campos = parsearTextoFormulario(texto);
 
             let idProyecto: number | null = null;
