@@ -902,9 +902,9 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
         });
 
         // Si es un duplicado (ON CONFLICT DO NOTHING) no devuelve fila: no se notifica
-        if (guardado) {
-            await this.notificarRespuesta(numero.id_trabajador, idLead, idCliente, texto || `[${tipo}]`);
-        }
+       if (guardado) {
+    await this.notificarRespuesta(numero.id_trabajador, idLead, idCliente);
+}
 
     }
     /** Evita una notificación por cada mensaje si el cliente escribe varios seguidos */
@@ -915,7 +915,7 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
         idAsesor: number | string,
         idLead: number | string,
         idCliente: number | string,
-        texto: string,
+       
     ) {
         try {
             const lead = Number(idLead);
@@ -934,7 +934,7 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
                 id_lead: lead,
                 tipo: 'WHATSAPP_RESPUESTA',
                 titulo: `${nombre} respondió`,
-                mensaje: texto.length > 80 ? texto.slice(0, 80) + '…' : texto,
+                mensaje: 'Pulsa para ir al lead del cliente',
             }); // quita el "as any" cuando coincida con ICrearNotificacion
         } catch (e: any) {
             // Una notificación fallida nunca debe romper el webhook
