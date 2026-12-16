@@ -6,11 +6,13 @@ import { WhatsappModule } from '../whatsapp/whatsapp.module';
 import { LeadsModule } from '../leads/leads.module';
 import { MetaLeadsController } from './metaleads.controller';
 import { MetaLeadsService } from './metaleads.service';
+import { NotificacionesModule } from '../notificaciones/notificaciones.module';
 
 @Module({
     imports: [
         forwardRef(() => WhatsappModule),
         LeadsModule,
+        NotificacionesModule
     ],
     controllers: [BotController, MetaLeadsController],
     providers: [

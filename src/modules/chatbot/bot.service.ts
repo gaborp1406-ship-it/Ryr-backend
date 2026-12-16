@@ -130,7 +130,7 @@ const ETIQUETA: Record<keyof DatosLead, string> = {
     nombres: 'nombres',
     apellidos: 'apellidos',
     celular: 'celular (el cliente usa username de WhatsApp y no vemos su número)',
-    dni: 'DNI (8 dígitos, opcional)',
+    dni: 'documento de identidad (DNI, carnet de extranjería o pasaporte)',
     dormitorios: 'cantidad de dormitorios (1 a 4; acepta rangos como "2 o 3" o "todos")',
     cochera: 'cochera (con o sin; solo porque pidió 3 o 4 dormitorios)',
     compra_inmediata: 'si quiere comprar de inmediato o no',
@@ -147,7 +147,7 @@ const PREGUNTA: Record<keyof DatosLead, string> = {
     nombres: '¿Me indica sus nombres y apellidos, por favor?',
     apellidos: '¿Me indica sus apellidos, por favor?',
     celular: '¿Me comparte su número de celular, por favor? Por una actualización de WhatsApp no puedo ver su número de teléfono.',
-    dni: '¿Me indica su DNI? Es opcional; si prefiere no darlo, no hay inconveniente.',
+    dni: '¿Me indica su número de documento de identidad (DNI o carnet de extranjería), por favor?',
     dormitorios: '¿Cuántos dormitorios está buscando?',
     cochera: '¿Lo desea con cochera o sin cochera?',
     compra_inmediata: '¿Planea comprar pronto o más adelante?',
@@ -177,10 +177,20 @@ const RESPUESTAS_CIERRE = [
     'Con gusto. Si necesita ayuda en algo más, no dude en escribirnos.',
 ];
 
-/** Cliente ya derivado (dentro de la ventana) que escribe algo que no es cierre ni una consulta nueva (ej: "puede ser a partir de las 5pm") */
-const RESPUESTA_POST_DERIVACION =
-    'Ya registré su solicitud. El asesor se comunicará con usted y podrá coordinar ese detalle directamente con él. Si desea información de otro proyecto, indíqueme cuál.';
+/** Cuando el cliente dice que NO quiere dar un dato: se acepta con cortesía y se sigue con la siguiente pregunta */
+const RESPUESTAS_RECHAZO = [
+    'Entendido, no hay inconveniente. Continuemos.',
+    'De acuerdo, no hay inconveniente. Sigamos con su atención.',
+    'Sin problema, lo dejamos así. Continuemos.',
+];
 
+const RESPUESTAS_POST_DERIVACION = [
+    'Ya registré su solicitud. El asesor se comunicará con usted y podrá coordinar ese detalle directamente con él. Si desea información de otro proyecto, indíqueme cuál.',
+    'Su solicitud ya está registrada. Ese detalle se lo podrá dar el asesor cuando se comunique con usted. Si le interesa otro proyecto, con gusto le ayudo.',
+    'Entiendo su consulta. Para darle la información correcta, el asesor la verá directamente con usted en su llamada o mensaje. Si desea conocer otro proyecto, solo indíqueme cuál.',
+    'Esa consulta quedó en manos del asesor, quien se comunicará con usted a la brevedad. Si necesita información de otro proyecto, estoy para ayudarle.',
+    'Con gusto. El asesor que tiene su solicitud le resolverá ese punto en cuanto se contacte con usted. Si desea ver otro proyecto, dígame cuál.',
+];
 /** Respuestas a reclamos (se guardan en bot_reclamos para que una persona los atienda) */
 const RESPUESTA_RECLAMO_SIN_CONTACTO =
     'Lamento mucho lo sucedido. Voy a reportarlo para que otra persona del equipo se comunique con usted a la brevedad.';
@@ -285,12 +295,6 @@ export class BotService {
             .filter(Boolean);
     }
 
-    // ───────────────────────── flujo principal ─────────────────────────
-
-    /**
-     * @param proyectoReferido  opcional: proyecto del anuncio por el que llegó el lead.
-     *                          Solo se aplica si la sesión aún no tiene proyectos.
-     */
     async procesarMensaje(telefonoRaw: string, textoRaw: string, proyectoReferido?: string): Promise<RespuestaBot> {
         const telefono = this.normalizarTelefono(telefonoRaw);
         if (!telefono) throw new BadRequestException('Teléfono inválido');
@@ -335,7 +339,6 @@ export class BotService {
         const derivadaPrevia = !!previa && previa.estado !== 'recopilando';
 
         // Cliente ya derivado que solo agradece o se despide ("gracias", "ok", 👍): un cierre y nada más.
-        // Aplica siempre (también pasada la ventana): un "gracias" nunca abre una sesión nueva.
         if (previa && derivadaPrevia && this.esCierre(texto)) {
             const respuesta = this.respuestaCierre(previa.historial);
             await this.anotarHistorial(previa, texto, respuesta);
@@ -348,15 +351,15 @@ export class BotService {
         }
 
         // Cliente derivado hace menos de la ventana (5 h): si no pide algo nuevo, NO se abre otra sesión.
-        // Un anuncio del MISMO proyecto que ya se le atendió no cuenta como consulta nueva.
         const yaTenia = (this.normalizarDatos(previa?.datos).proyectos ?? []).map((n) => this.sinTildes(n));
         const referidoNuevo = proyectoReferido && !yaTenia.includes(this.sinTildes(proyectoReferido))
             ? proyectoReferido
             : undefined;
 
         if (previa && derivadaPrevia && previa.en_ventana && !this.pideNuevaConsulta(texto, proyectos, referidoNuevo)) {
-            await this.anotarHistorial(previa, texto, RESPUESTA_POST_DERIVACION);
-            return this.respuestaFija(previa, RESPUESTA_POST_DERIVACION);
+            const respuesta = this.respuestaPostDerivacion(previa.historial);
+            await this.anotarHistorial(previa, texto, respuesta);
+            return this.respuestaFija(previa, respuesta);
         }
 
         const sesion = await this.abrirSesion(telefono, previa);
@@ -384,10 +387,8 @@ export class BotService {
         const hayVideoPendiente = (sesion.datos.proyectos ?? []).some((n) => !sesion.proyectosEnviados.includes(n));
 
         // El cliente solo saluda ("Hola"): saludo fijo + pregunta pendiente, sin llamar a la IA.
-        // Si hay un video pendiente NO se usa este atajo: se pasa al flujo normal para enviarlo.
         if (this.esSaludo(texto) && !proyectoReferido && !hayVideoPendiente) {
             const pregunta = this.preguntaPendiente(sesion.datos, sinTelefono);
-            // Solo se presenta al inicio de la conversación; si ya venía conversando, continúa con la pregunta pendiente
             const respuesta = primerMensaje && !omitirPresentacion
                 ? `${this.presentacion(sesion.recurrente ? (sesion.datos.nombres ?? '').split(' ')[0] : '')} ${pregunta}`
                 : this.conPrefijoContinuar(pregunta);
@@ -412,7 +413,8 @@ export class BotService {
         const { entrada, uso } = await this.llamarModelo(sesion, proyectos, primerMensaje);
 
         // 1) Validar lo que la IA dice que entendió (la IA propone, el código decide)
-        const { datos, errores, vendidos: vendidosIA } = this.aplicarDatos(sesion.datos, entrada.datos, proyectos, sinTelefono);
+        // CAMBIO: ahora también se recibe `rechazados`
+        const { datos, errores, vendidos: vendidosIA, rechazados } = this.aplicarDatos(sesion.datos, entrada.datos, proyectos, sinTelefono);
         // Proyectos agotados que el cliente pidió (por el anuncio o por lo que escribió)
         const vendidos = [...new Set([...vendidosReferido, ...vendidosIA])];
 
@@ -447,6 +449,7 @@ export class BotService {
             ? `Tenemos proyectos en ${this.unir(zonasDisponibles)}. ¿Por qué zona le gustaría un proyecto?`
             : '¿Por qué zona le gustaría un proyecto?';
         let preguntaZona = false;
+        let respuestaRechazo = false; // CAMBIO
 
         const avisoVendido = vendidos.length
             ? `${this.unir(vendidos)} ${vendidos.length > 1 ? 'ya están vendidos' : 'ya está vendido'} por completo.`
@@ -464,17 +467,15 @@ export class BotService {
                 ? 'Con gusto. Voy a pasar su solicitud a un asesor para que se comunique con usted. Le escribirá desde su WhatsApp en unos minutos.'
                 : `Con gusto. Dejé registrada su solicitud para que un asesor se comunique con usted. ${MENSAJE_FUERA_HORARIO}`;
         } else if (errores.includes('dni')) {
-            respuesta = 'El DNI debe tener 8 dígitos. ¿Me lo confirma, por favor? Si prefiere no darlo, no hay inconveniente.';
+            respuesta = 'No pude validar ese número. ¿Me confirma su documento de identidad (DNI o carnet de extranjería), por favor?';
         } else if (errores.includes('celular')) {
             respuesta = 'Para que un asesor pueda contactarle necesito un número de celular válido. ¿Me lo indica nuevamente, por favor?';
         } else if (errores.includes('dormitorios')) {
             respuesta = 'Nuestros departamentos tienen de 1 a 4 dormitorios. ¿Cuántos necesita?';
         } else if (vendidos.length && faltantes[0] === 'proyectos') {
-            // Pidió un proyecto agotado y no tiene otro: se le pregunta por la zona de su preferencia
             preguntaZona = true;
             respuesta = preguntaDeZona;
         } else if (entrada.consulta_proyectos && faltantes.length && !errores.length) {
-            // El cliente pregunta qué proyectos hay: no se listan, se le pregunta por la zona
             preguntaZona = true;
             respuesta = entrada.consulta_proyectos === 'proyectos' ? `Con gusto. ${preguntaDeZona}` : preguntaDeZona;
         } else if (!faltantes.length) {
@@ -489,6 +490,13 @@ export class BotService {
             respuesta = `¡Muchas gracias${nombre ? `, ${nombre}` : ''}! 🙌 Registré su interés en ${interes}. ${enHorario ? 'Un asesor se comunicará con usted en unos minutos desde su WhatsApp para brindarle la atención que necesita.' : MENSAJE_FUERA_HORARIO}`;
         }
 
+        // CAMBIO: el cliente no quiso dar un dato: se acepta con cortesía y sigue la siguiente pregunta
+        if (accion === 'continuar' && faltantes.length && rechazados.length && !errores.length && !preguntaZona) {
+            const ack = RESPUESTAS_RECHAZO[Math.floor(Math.random() * RESPUESTAS_RECHAZO.length)];
+            respuesta = `${ack} ${PREGUNTA[faltantes[0]]}`;
+            respuestaRechazo = true;
+        }
+
         // Nunca saludar en la respuesta de la IA: el saludo solo lo manda el sistema
         if (estado !== 'humano') {
             const limpia = this.quitarSaludo(respuesta);
@@ -496,7 +504,8 @@ export class BotService {
         }
 
         // Una sola pregunta, siempre la del dato que realmente falta (descarta preguntas sueltas de la IA)
-        if (accion === 'continuar' && faltantes.length && !errores.length && !preguntaZona) {
+        // CAMBIO: se agrega !respuestaRechazo
+        if (accion === 'continuar' && faltantes.length && !errores.length && !preguntaZona && !respuestaRechazo) {
             respuesta = this.unaSolaPregunta(respuesta, faltantes[0]);
         }
 
@@ -522,8 +531,14 @@ export class BotService {
                     const de = this.esProyectoTodos(nombreProyecto)
                         ? 'de todos nuestros proyectos'
                         : `del proyecto ${nombreProyecto}`;
+                    // Cliente de formulario que acaba de pulsar "Continuar": "Excelente, Gabriel. A continuación le comparto..."
+                    const esPrimerMensajeFormulario = primerMensaje && sesion.datos.origen === 'formulario';
+                    const nombreCliente = (datos.nombres ?? '').split(' ')[0];
+
                     const aviso = presentaciones === 0
-                        ? `Excelente elección. A continuación le comparto la presentación ${de}.`
+                        ? (esPrimerMensajeFormulario
+                            ? `Excelente${nombreCliente ? `, ${nombreCliente}` : ''}. A continuación le comparto la presentación ${de}.`
+                            : `Excelente elección. A continuación le comparto la presentación ${de}.`)
                         : `Asimismo, le comparto la presentación ${de}.`;
                     mensajes.push({ tipo: 'texto', texto: aviso });
                     if (media.video_url) {
@@ -550,6 +565,20 @@ export class BotService {
             !errores.includes('dormitorios')
         ) {
             respuesta = this.conPrefijoContinuar(PREGUNTA[faltantes[0]]);
+        }
+
+        // Cliente de formulario que acaba de pulsar "Continuar": se le pide el primer dato que falta
+        if (
+            primerMensaje &&
+            sesion.datos.origen === 'formulario' &&
+            presentaciones === 0 &&
+            accion === 'continuar' &&
+            faltantes.length &&
+            !preguntaZona &&
+            !errores.length
+        ) {
+            const nombre = (datos.nombres ?? '').split(' ')[0];
+            respuesta = this.conPrefijoExcelente(nombre, PREGUNTA[faltantes[0]]);
         }
 
         // Si pidió un proyecto agotado, el aviso va al inicio del mensaje
@@ -667,6 +696,23 @@ export class BotService {
         return lista[Math.floor(Math.random() * lista.length)];
     }
 
+
+    /**
+ * Elige la respuesta post-derivación: la primera de la lista que aún no se le dijo al cliente.
+ * Si ya se usaron todas, elige una distinta de la última que recibió.
+ */
+    private respuestaPostDerivacion(historial: unknown): string {
+        const h = Array.isArray(historial) ? (historial as MensajeBot[]) : [];
+        const dichas = h.filter((m) => m?.role === 'assistant').map((m) => String(m.content ?? ''));
+
+        const nuevas = RESPUESTAS_POST_DERIVACION.filter((r) => !dichas.some((d) => d.includes(r)));
+        if (nuevas.length) return nuevas[0];
+
+        const ultima = dichas[dichas.length - 1] ?? '';
+        const opciones = RESPUESTAS_POST_DERIVACION.filter((r) => !ultima.includes(r));
+        const lista = opciones.length ? opciones : RESPUESTAS_POST_DERIVACION;
+        return lista[Math.floor(Math.random() * lista.length)];
+    }
     /**
      * Guarda lo que dijo el cliente y la respuesta en el historial de la sesión ya derivada.
      * NO toca fecha_actualizacion: así la ventana de 5 h sigue contando desde la derivación.
@@ -825,7 +871,7 @@ export class BotService {
                         properties: {
                             nombres: { type: 'string' },
                             apellidos: { type: 'string' },
-                            dni: { type: 'string', description: '8 dígitos' },
+                            dni: { type: 'string', description: 'Número de documento de identidad (DNI de 8 dígitos, carnet de extranjería o pasaporte), tal como lo escribió' },
                             ...(sinTelefono
                                 ? {
                                     celular: {
@@ -1001,7 +1047,7 @@ ORDEN DE LAS PREGUNTAS (una a la vez):
 1. Proyecto de interés. Pregunta solo por el proyecto que le interesa SIN mencionar ni listar los proyectos. Si el cliente responde con una zona o ubicación en vez de un proyecto (ej: "en Surco", "por Miraflores"), guárdala en "ubicacion" y sigue con la siguiente pregunta; no insistas con el proyecto. El sistema se encarga de asociar la zona con el proyecto que corresponda.
 2. Nombres y apellidos (se piden juntos).
 ${celularRegla}
-3. DNI (8 dígitos). Es opcional: la pregunta oficial ya se lo indica. Si no quiere darlo, continúa con cortesía y sin comentarios.
+3. Documento de identidad (DNI, carnet de extranjería o pasaporte). Pídelo de forma directa, sin decir que es opcional. Solo si el cliente dice expresamente que no quiere darlo o no lo tiene, ponlo en "no_quiere_dar": el sistema responde con cortesía y sigue con la siguiente pregunta.
 4. Cantidad de dormitorios (1 a 4). Si el cliente indica 3 o 4 dormitorios (o "todos"), pregunta a continuación si lo quiere con cochera o sin cochera.
 5. Si quiere comprar pronto o no. Si responde que no, que será más adelante o que aún no lo sabe, acéptalo con naturalidad y pasa a la pregunta 6: NUNCA termines ni enfríes la conversación en este punto.
 6. Presupuesto aproximado. Al tenerlo, el sistema cierra la conversación y lo deriva al asesor.
@@ -1032,7 +1078,7 @@ ${reglaTodos}- Cuando el cliente nombra un proyecto, el sistema le envía la pre
 - No repitas preguntas por datos que ya tienes.
 - En "datos" incluye solo lo que el cliente dijo o corrigió en su ÚLTIMO mensaje.
 - Si el cliente nombra un proyecto parecido a uno de la lista, usa el nombre exacto de la lista. Si no coincide con ninguno, trátalo como una posible ubicación o pregúntale con amabilidad a qué proyecto se refiere.
-- El DNI tiene 8 dígitos. Si no los tiene, pídelo de nuevo una vez; si no quiere darlo, no insistas.
+- El documento puede ser DNI (8 dígitos), carnet de extranjería (más dígitos) o pasaporte (letras y números). Si el número parece incorrecto, pídelo de nuevo una vez; si no quiere darlo, no insistas.
 - La información y el video de cada proyecto los envía el sistema. Las líneas entre corchetes en mensajes anteriores son notas del sistema; nunca las escribas.
 - NO inventes ni confirmes precios, disponibilidad, fechas de entrega ni características. Si preguntan algo así, indica que el asesor le dará ese detalle y retoma la pregunta pendiente.
 - No pidas ningún otro dato (ni correo, ni dirección).
@@ -1051,10 +1097,10 @@ ${reglaTodos}- Cuando el cliente nombra un proyecto, el sistema le envía la pre
      * el resumen nunca se pierde ni queda cortado.
      */
     async resumirConversacion(historial: MensajeBot[], datos: DatosLead, resultado = 'COMPLETO'): Promise<string> {
+        const documento = datos.dni ?? '';
         const ficha: any = { ...datos };
         delete ficha.preguntado;
-        delete ficha.dni; // el DNI no se manda a la IA ni va en la ficha
-
+        delete ficha.dni;
         const origen =
             esOrigenFormulario(datos.origen) ? 'Formulario de anuncios de Meta (dejó sus datos en el formulario y continuó por WhatsApp)'
                 : datos.origen === 'anuncio' ? 'Anuncio con botón de WhatsApp'
@@ -1063,7 +1109,11 @@ ${reglaTodos}- Cuando el cliente nombra un proyecto, el sistema le envía la pre
         const encabezado = this.nombreCompleto(datos);
         // Los números de 8 dígitos (DNI) se ocultan antes de enviar la conversación
         const transcripcion = historial
-            .map((m) => `${m.role === 'user' ? 'Cliente' : 'ARIA'}: ${String(m.content).replace(/\b\d{8}\b/g, '[DNI]')}`)
+            .map((m) => {
+                let t = String(m.content).replace(/\b\d{8}\b/g, '[DNI]');
+                if (documento) t = t.split(documento).join('[DNI]');
+                return `${m.role === 'user' ? 'Cliente' : 'ARIA'}: ${t}`;
+            })
             .join('\n');
 
         const herramienta: Anthropic.Messages.Tool = {
@@ -1270,17 +1320,22 @@ Reglas: usa solo lo que consta en DATOS o en la conversación; si un dato no exi
         nuevo: Record<string, unknown> | undefined,
         proyectos: Proyecto[],
         sinTelefono = false,
-    ): { datos: DatosLead; errores: string[]; vendidos: string[] } {
+    ): { datos: DatosLead; errores: string[]; vendidos: string[]; rechazados: string[] } {
         const datos: DatosLead = { ...actual };
         const errores: string[] = [];
         const vendidos: string[] = [];
-        if (!nuevo) return { datos, errores, vendidos };
+        if (!nuevo) return { datos, errores, vendidos, rechazados: [] };
+
 
         const omitidos = new Set<string>(actual.omitidos ?? []);
 
         // Datos que el cliente no quiere dar: se registran para no insistir
+        const rechazados: string[] = [];
         for (const c of this.comoLista(nuevo.no_quiere_dar)) {
-            if ((CAMPOS_OMITIBLES as readonly string[]).includes(c)) omitidos.add(c);
+            if ((CAMPOS_OMITIBLES as readonly string[]).includes(c)) {
+                if (!omitidos.has(c)) rechazados.push(c);
+                omitidos.add(c);
+            }
         }
 
         for (const campo of ['nombres', 'apellidos'] as const) {
@@ -1289,10 +1344,11 @@ Reglas: usa solo lo que consta en DATOS o en la conversación; si un dato no exi
                 if (v) datos[campo] = v; else errores.push(campo);
             }
         }
-
         if (nuevo.dni !== undefined && nuevo.dni !== null && String(nuevo.dni).trim() !== '') {
-            const d = String(nuevo.dni).replace(/\D/g, '');
-            if (/^\d{8}$/.test(d)) datos.dni = d; else errores.push('dni');
+            // Se quitan espacios, puntos y guiones; se pasa a mayúsculas (pasaportes tienen letras)
+            const d = String(nuevo.dni).replace(/[\s.\-]/g, '').toUpperCase();
+            const digitos = (d.match(/\d/g) ?? []).length;
+            if (/^[A-Z0-9]{6,15}$/.test(d) && digitos >= 5) datos.dni = d; else errores.push('dni');
         }
 
         // Celular (solo clientes con username de WhatsApp)
@@ -1366,7 +1422,8 @@ Reglas: usa solo lo que consta en DATOS o en la conversación; si un dato no exi
         }
         if (omitidos.size) datos.omitidos = [...omitidos]; else delete datos.omitidos;
 
-        return { datos, errores, vendidos };
+        // Si en el mismo mensaje sí dio el dato, no cuenta como rechazo
+        return { datos, errores, vendidos, rechazados: rechazados.filter((c) => !(datos as any)[c]) };
     }
 
     /** Limpia el texto de la IA: sin emojis ni caracteres de otros alfabetos (chino, cirílico, etc.) */
@@ -1416,7 +1473,10 @@ Reglas: usa solo lo que consta en DATOS o en la conversación; si un dato no exi
         const q = pregunta.replace(/^(¿)(\p{Lu})/u, (_m, a: string, b: string) => a + b.toLowerCase());
         return `Para continuar con su atención, ${q}`;
     }
-
+    /** Primera respuesta tras el botón "Continuar" de la plantilla: "Excelente, Gabriel. ¿Me indica ...?" */
+    private conPrefijoExcelente(nombre: string, pregunta: string): string {
+        return `Excelente${nombre ? `, ${nombre}` : ''}. ${pregunta}`;
+    }
     /** Quita un saludo inicial ("¡Hola!", "Hola de nuevo", "Hola, Gabriel", "Buenos días"...) */
     private quitarSaludo(texto: string): string {
         const sinSaludo = texto

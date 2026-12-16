@@ -67,7 +67,7 @@ export class LeadRepository {
 
 
 
-    async fn_listar_proyectos_lead(idLead: number) {
+  async fn_listar_proyectos_lead(idLead: number) {
     return this.dataSource.query(
       `SELECT * FROM fn_listar_proyectos_lead($1)`,
       [idLead],
@@ -111,18 +111,60 @@ export class LeadRepository {
     );
   }
 
-  async fn_guardar_interes_proyectos_lead(dto: GuardarInteresProyectosDto) {
-  const result = await this.dataSource.query(
-    `SELECT * FROM fn_guardar_interes_proyectos_lead($1, $2::jsonb, $3, $4)`,
-    [
-      dto.id_lead,
-      JSON.stringify(dto.intereses),
-      dto.id_proyecto_principal ?? null,
-      dto.usuario_modificacion,
-    ],
-  );
-  return result[0];
+
+
+  async registrar_origen_cliente(
+    idLead: number,
+    respuesta: string,
+  ): Promise<boolean> {
+    const result = await this.dataSource.query(
+      `
+    SELECT public.fn_registrar_origen_cliente(
+      $1::int8,
+      $2::text
+    ) AS registrado
+  `,
+      [idLead, respuesta],
+    );
+    return result[0].registrado;
+  }
+
+ async obtener_origen_cliente(
+  idLead: number,
+): Promise<{ origen_cliente: boolean; respuesta: string | null; fecha_creacion: string | null }> {
+ const result = await this.dataSource.query(
+  `
+  SELECT
+    l.origen_cliente,
+    o.respuesta,
+    to_char(o.fecha_creacion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion
+  FROM public.com_leads l
+  LEFT JOIN public.com_leads_origen o ON o.id_lead = l.id
+  WHERE l.id = $1::int8
+  `,
+  [idLead],
+);
+
+  return {
+    origen_cliente: result[0]?.origen_cliente ?? false,
+    respuesta: result[0]?.respuesta ?? null,
+    fecha_creacion: result[0]?.fecha_creacion ?? null,
+  };
 }
+
+
+  async fn_guardar_interes_proyectos_lead(dto: GuardarInteresProyectosDto) {
+    const result = await this.dataSource.query(
+      `SELECT * FROM fn_guardar_interes_proyectos_lead($1, $2::jsonb, $3, $4)`,
+      [
+        dto.id_lead,
+        JSON.stringify(dto.intereses),
+        dto.id_proyecto_principal ?? null,
+        dto.usuario_modificacion,
+      ],
+    );
+    return result[0];
+  }
   async importar_leads(
     data: IImportarLeads,
   ): Promise<IImportarLeadsResultado[]> {
@@ -220,13 +262,13 @@ export class LeadRepository {
     return result;
   }
 
-async embudoCliente(idLead: number) {
-  const rows = await this.dataSource.query(
-    `SELECT public.com_embudo_cliente($1) AS data`,
-    [idLead]
-  );
-  return rows[0]?.data ?? null;
-}
+  async embudoCliente(idLead: number) {
+    const rows = await this.dataSource.query(
+      `SELECT public.com_embudo_cliente($1) AS data`,
+      [idLead]
+    );
+    return rows[0]?.data ?? null;
+  }
   async exportarCierres(
     fechaInicio?: string,
     fechaFin?: string,
@@ -251,29 +293,29 @@ async embudoCliente(idLead: number) {
     return result;
   }
 
-async exportarClientesPotenciales(
-  fechaInicio?: string,
-  fechaFin?: string,
-  idAsesor?: number,
-  etapas?: number[]
-) {
-  const result = await this.dataSource.query(
-    `
+  async exportarClientesPotenciales(
+    fechaInicio?: string,
+    fechaFin?: string,
+    idAsesor?: number,
+    etapas?: number[]
+  ) {
+    const result = await this.dataSource.query(
+      `
     SELECT *
     FROM public.com_exportar_clientes_potenciales(
       $1::date, $2::date, $3::integer, $4::integer[]
     )
     `,
-    [
-      fechaInicio ?? null,
-      fechaFin ?? null,
-      idAsesor ?? null,
-      etapas && etapas.length ? etapas : null,
-    ]
-  );
+      [
+        fechaInicio ?? null,
+        fechaFin ?? null,
+        idAsesor ?? null,
+        etapas && etapas.length ? etapas : null,
+      ]
+    );
 
-  return result;
-}
+    return result;
+  }
 
 
   async listar_clientes_potenciales(data: IListarClientesPotenciales) {
@@ -390,7 +432,7 @@ async exportarClientesPotenciales(
     return result[0];
   }
 
-    async obtener_datos_cierre(id_etapa_cierre: number) {
+  async obtener_datos_cierre(id_etapa_cierre: number) {
 
     const result =
       await this.dataSource.query(
@@ -440,19 +482,19 @@ async exportarClientesPotenciales(
         : null,
       datos: row.id
         ? {
-            id: Number(row.id),
-            id_etapa_cierre: Number(row.id_etapa_cierre),
-            id_proyecto: Number(row.id_proyecto),
-            numero_departamento: row.numero_departamento,
-            fecha_cierre: row.fecha_cierre,
-            monto_departamento: row.monto_departamento,
-            separacion_pagada: row.separacion_pagada,
-            observaciones: row.observaciones,
-            incluye_estacionamiento: row.incluye_estacionamiento,
-            numero_estacionamiento: row.numero_estacionamiento,
-            monto_estacionamiento: row.monto_estacionamiento,
-            moneda: row.moneda,
-          }
+          id: Number(row.id),
+          id_etapa_cierre: Number(row.id_etapa_cierre),
+          id_proyecto: Number(row.id_proyecto),
+          numero_departamento: row.numero_departamento,
+          fecha_cierre: row.fecha_cierre,
+          monto_departamento: row.monto_departamento,
+          separacion_pagada: row.separacion_pagada,
+          observaciones: row.observaciones,
+          incluye_estacionamiento: row.incluye_estacionamiento,
+          numero_estacionamiento: row.numero_estacionamiento,
+          monto_estacionamiento: row.monto_estacionamiento,
+          moneda: row.moneda,
+        }
         : null,
     };
   }

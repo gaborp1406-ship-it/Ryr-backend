@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 import { BotService, esOrigenFormulario } from './bot.service';
 import { esMensajeFormulario, parsearTextoFormulario } from './formulario.util';
 import type { Salida, RespuestaBot, LeadPayload } from './bot.service';
+import { NotificacionesService } from '../notificaciones/notificaciones.service';
 
 /** Acciones de fn_crear_lead_v8 en las que NO se creó lead: el caso va a bot_reservaciones */
 const ACCIONES_SIN_LEAD = ['SIN_ASESOR_ACTIVO', 'PENDIENTE_ASESOR_NO_ACTIVO', 'ASESOR_INVALIDO'];
@@ -57,6 +58,7 @@ export class BotWaService {
     constructor(
         private readonly bot: BotService,
         private readonly dataSource: DataSource,
+        private readonly notificaciones: NotificacionesService,
     ) { }
 
     private get botPhoneId(): string | undefined {
@@ -570,15 +572,7 @@ export class BotWaService {
         }
     }
 
-    // ───────────────────────── crear lead en el CRM ─────────────────────────
 
-    /**
-     * Llama a fn_crear_lead_v8.
-     *  - idAsesor != null -> el lead se crea con ese asesor (si es asesor válido y está activo/ocupado)
-     *  - idAsesor == null -> rotación automática
-     *  - Si el cliente ya tiene un lead activo, v8 NO crea otro: agrega el proyecto al lead existente
-     *    (accion CREADO_NUEVO_PROYECTO) o avisa que ya lo tiene (ALERTA), con el asesor de ese lead.
-     */
     private async crearLeadCRM(d: {
         idAsesor: number | null;
         idProyecto: number;
@@ -595,14 +589,54 @@ export class BotWaService {
         return rows[0];
     }
 
-    // ───────────────────────── derivar al asesor ─────────────────────────
-
     /**
-     * Dentro del horario de atención (hora de Perú: L-S 9:00-20:00, Dom 9:30-18:30) crea un lead por proyecto.
-     * Fuera de horario, o si no hay teléfono / proyecto / asesor disponible / falla el CRM, guarda el caso
-     * en bot_reservaciones para derivarlo manualmente después. NO se envía saludo del asesor: él escribe por su cuenta.
-     * Devuelve las líneas de log y los ids de leads / reservaciones creados (para anclar el resumen).
-     */
+  * Avisa al asesor según lo que devolvió fn_crear_lead_v8 (mismos avisos que LeadService.crearLead).
+  * Nunca lanza error: una notificación fallida no debe romper el flujo del bot.
+  */
+    private async notificarLead(res: ResultadoLeadCRM): Promise<void> {
+        try {
+            if (!res.debe_notificar) return;
+
+            // Cliente ya tiene lead activo en el mismo proyecto
+            if (res.accion === 'ALERTA' && res.id_asesor_anterior && res.id_lead_anterior) {
+                await this.notificaciones.crearYEmitir({
+                    id_asesor: res.id_asesor_anterior,
+                    id_lead: Number(res.id_lead_anterior),
+                    tipo: 'CLIENTE_ACTIVO_MISMO_PROYECTO',
+                    titulo: 'Cliente preguntando nuevamente',
+                    mensaje: 'El cliente está preguntando nuevamente por el proyecto. Contáctalo.',
+                });
+                return;
+            }
+
+            // Lead nuevo en otro proyecto
+            if (res.accion === 'CREADO_NUEVO_PROYECTO' && res.id_asesor && res.id_lead) {
+                await this.notificaciones.crearYEmitir({
+                    id_asesor: res.id_asesor,
+                    id_lead: Number(res.id_lead),
+                    tipo: 'NUEVO_LEAD',
+                    titulo: 'Cliente preguntando por otro proyecto',
+                    mensaje:
+                        res.mensaje ||
+                        'El cliente está interesado en otro proyecto. Revisa el nuevo lead.',
+                });
+                return;
+            }
+
+            // Lead nuevo normal
+            if (res.accion === 'CREADO' && res.id_asesor && res.id_lead) {
+                await this.notificaciones.crearYEmitir({
+                    id_asesor: res.id_asesor,
+                    id_lead: Number(res.id_lead),
+                    tipo: 'NUEVO_LEAD',
+                    titulo: 'Nuevo lead asignado',
+                    mensaje: res.mensaje || 'Tienes un nuevo lead asignado. Revísalo en tu listado.',
+                });
+            }
+        } catch (e: any) {
+            this.logger.error(`No se pudo notificar el lead ${res.id_lead ?? '-'}: ${e?.message}`);
+        }
+    }
     private async derivar(idWhatsapp: string, r: RespuestaBot, resumen = ''): Promise<Derivacion> {
         const payloads: LeadPayload[] = r.lead_payloads ?? [];
         const resultados: string[] = [];
@@ -682,11 +716,9 @@ export class BotWaService {
             }
 
             // Con v8, varios proyectos del mismo cliente caen en el MISMO lead: sin duplicar para no repetir el resumen
-            if (res.id_lead && !leadIds.includes(String(res.id_lead))) leadIds.push(String(res.id_lead));
-
-            // TODO notificación: la función solo DEVUELVE debe_notificar / id_asesor_anterior / mensaje.
-            // Si el antiguo LeadService.crearLead enviaba la notificación (websocket, push, etc.),
-            // llama aquí a ese mismo código usando `res`.
+            const idLeadReal = res.id_lead ?? res.id_lead_anterior;
+            if (idLeadReal && !leadIds.includes(String(idLeadReal))) leadIds.push(String(idLeadReal));
+            await this.notificarLead(res);
 
             resultados.push(
                 `${etiqueta}: ${res.accion}${res.id_lead ? ` (lead ${res.id_lead}, asesor ${res.id_asesor ?? '-'})` : ''}`,
@@ -822,9 +854,13 @@ export class BotWaService {
                         continue;
                     }
 
-                    const idLead = String(res.id_lead);
+                    const idLeadReal = res.id_lead ?? res.id_lead_anterior;
+                    if (!idLeadReal) throw new Error(`fn_crear_lead_v8 (${res.accion}) no devolvió ningún lead`);
+                    const idLead = String(idLeadReal);
+
                     await fijar('DERIVADO', null, { idLead, accionCrm: res.accion });
                     await this.anclarResumenReserva(row, idLead);
+                    await this.notificarLead(res);
                     informe.derivadas++;
                     informe.detalle.push(`${etiqueta}: ${res.accion} (lead ${idLead}, asesor ${res.id_asesor ?? '-'})`);
                 } catch (e: any) {
@@ -873,19 +909,6 @@ export class BotWaService {
         }
     }
 
-    /** Lista reservaciones por estado (PENDIENTE | DERIVADO | REVISAR | ERROR | DERIVANDO) */
-    async listarReservaciones(estado = 'PENDIENTE', limite = 100) {
-        const n = Math.min(Math.max(Number(limite) || 100, 1), 500);
-        return this.dataSource.query(
-            `SELECT id, id_whatsapp, telefono, nombres, apellidos, numero_documento, id_proyecto, proyecto_nombre,
-                    motivo, estado, id_lead, accion_crm, intentos, error, resumen, fecha_creacion, fecha_derivacion
-               FROM bot_reservaciones
-              WHERE estado = $1
-              ORDER BY fecha_creacion, id
-              LIMIT $2`,
-            [String(estado).toUpperCase(), n],
-        );
-    }
 
     /** Devuelve una reservación REVISAR / ERROR a PENDIENTE (después de corregirla) */
     async reabrirReservacion(id: number): Promise<boolean> {
@@ -898,4 +921,79 @@ export class BotWaService {
         );
         return rows.length > 0;
     }
+
+
+    /** Fechas 'YYYY-MM-DD' -> null si vienen vacías */
+private fechaOpcional(v?: string): string | null {
+    const s = (v ?? '').trim();
+    return s || null;
+}
+
+/**
+ * Lista reservaciones (leads de la noche).
+ * estado: PENDIENTE (por defecto) | DERIVADO | REVISAR | ERROR | DERIVANDO | TODOS
+ * desde / hasta: 'YYYY-MM-DD' sobre fecha_creacion (hasta incluye todo ese día).
+ */
+async listarReservaciones(estado = 'PENDIENTE', limite = 100, desde?: string, hasta?: string) {
+    const n = Math.min(Math.max(Number(limite) || 100, 1), 500);
+    const est = String(estado || 'PENDIENTE').toUpperCase();
+
+    return this.dataSource.query(
+        `SELECT id, id_whatsapp, telefono, nombres, apellidos, numero_documento, id_proyecto, proyecto_nombre,
+                motivo, estado, id_lead, accion_crm, intentos, error, resumen,
+                to_char(fecha_creacion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion,
+                to_char(fecha_derivacion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_derivacion
+           FROM bot_reservaciones
+          WHERE ($1::text = 'TODOS' OR estado = $1::text)
+            AND ($2::date IS NULL OR bot_reservaciones.fecha_creacion >= $2::date)
+            AND ($3::date IS NULL OR bot_reservaciones.fecha_creacion < $3::date + 1)
+          ORDER BY bot_reservaciones.fecha_creacion, id
+          LIMIT $4`,
+        [est, this.fechaOpcional(desde), this.fechaOpcional(hasta), n],
+    );
+}
+
+/**
+ * Lista reclamos del bot.
+ * estado: PENDIENTE (por defecto) | ATENDIDO | TODOS
+ * desde / hasta: 'YYYY-MM-DD' sobre fecha_creacion (hasta incluye todo ese día).
+ * Más recientes primero.
+ */
+async listarReclamos(estado = 'PENDIENTE', limite = 100, desde?: string, hasta?: string) {
+    const n = Math.min(Math.max(Number(limite) || 100, 1), 500);
+    const est = String(estado || 'PENDIENTE').toUpperCase();
+
+    return this.dataSource.query(
+        `SELECT id, id_whatsapp, telefono, tipo, mensaje, datos, estado,
+                to_char(fecha_creacion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion,
+                to_char(fecha_atencion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_atencion
+           FROM bot_reclamos
+          WHERE ($1::text = 'TODOS' OR estado = $1::text)
+            AND ($2::date IS NULL OR bot_reclamos.fecha_creacion >= $2::date)
+            AND ($3::date IS NULL OR bot_reclamos.fecha_creacion < $3::date + 1)
+          ORDER BY bot_reclamos.fecha_creacion DESC, id DESC
+          LIMIT $4`,
+        [est, this.fechaOpcional(desde), this.fechaOpcional(hasta), n],
+    );
+}
+
+/**
+ * Marca un reclamo como ATENDIDO.
+ * Devuelve: { ok: true, ... } | { ok: false, motivo: 'NO_EXISTE' | 'YA_ATENDIDO' }
+ */
+async marcarReclamoAtendido(id: number) {
+    const rows = await this.dataSource.query(
+        `UPDATE bot_reclamos
+            SET estado = 'ATENDIDO',
+                fecha_atencion = timezone('America/Lima', now())
+          WHERE id = $1 AND estado = 'PENDIENTE'
+      RETURNING id, estado,
+                to_char(fecha_atencion, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_atencion`,
+        [id],
+    );
+    if (rows[0]) return { ok: true as const, ...rows[0] };
+
+    const existe = await this.dataSource.query(`SELECT estado FROM bot_reclamos WHERE id = $1`, [id]);
+    return { ok: false as const, motivo: existe[0] ? ('YA_ATENDIDO' as const) : ('NO_EXISTE' as const) };
+}
 }

@@ -11,6 +11,7 @@ import { ILeadsSemana, ILeadsSemanalFila } from './interface/leads-semanal-ryr.i
 import { LeadsSemanalRyrQueryDto } from './dto.ts/leads-semanal-ryr.dto';
 import { CambiarProyectoPrincipalDto } from './dto.ts/CambiarProyectoPrincipalDto';
 import { GuardarInteresProyectosDto } from './dto.ts/InteresProyectoDto';
+import { RegistrarOrigenClienteDto } from './dto.ts/registrar-origen-cliente.dto';
 
 @Injectable()
 export class LeadService {
@@ -81,7 +82,7 @@ export class LeadService {
 
   }
 
-  
+
   async listarleadsdiarios(id_trabajador: number) {
     try {
       const result =
@@ -281,17 +282,41 @@ export class LeadService {
 
 
   async guardarInteresProyectos(dto: GuardarInteresProyectosDto) {
-  try {
-    const res = await this.leadRepository.fn_guardar_interes_proyectos_lead(dto);
-    if (res.accion !== 'GUARDADO') throw new BadRequestException(res.mensaje);
-    return res;
-  } catch (error) {
-    if (error instanceof BadRequestException) throw error;
-    console.error('Error al guardar el interés por proyecto:', error);
-    throw new InternalServerErrorException('Error al guardar el interés por proyecto');
+    try {
+      const res = await this.leadRepository.fn_guardar_interes_proyectos_lead(dto);
+      if (res.accion !== 'GUARDADO') throw new BadRequestException(res.mensaje);
+      return res;
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      console.error('Error al guardar el interés por proyecto:', error);
+      throw new InternalServerErrorException('Error al guardar el interés por proyecto');
+    }
   }
-}
+  async registrarOrigenCliente(
+    idLead: number,
+    data: RegistrarOrigenClienteDto,
+  ): Promise<{ registrado: boolean }> {
+    try {
+      const registrado = await this.leadRepository.registrar_origen_cliente(
+        idLead,
+        data.respuesta,
+      );
+      return { registrado };
+    } catch (error) {
+      console.log('Error al registrar origen del cliente:', error);
+      throw error;
+    }
+  }
 
+async obtenerOrigenCliente(
+  idLead: number,
+): Promise<{
+  origen_cliente: boolean;
+  respuesta: string | null;
+  fecha_creacion: string | null;
+}> {
+  return this.leadRepository.obtener_origen_cliente(idLead);
+}
   async leadsSemanalRyr(
     data: LeadsSemanalRyrQueryDto,
   ): Promise<ILeadsSemana[]> {
@@ -753,19 +778,19 @@ export class LeadService {
     }
   }
 
-async exportarClientesPotenciales(
-  fechaInicio?: string,
-  fechaFin?: string,
-  idAsesor?: number,
-  etapas?: number[]
-): Promise<Buffer> {
-  try {
-    const rows = await this.leadRepository.exportarClientesPotenciales(
-      fechaInicio,
-      fechaFin,
-      idAsesor,
-      etapas
-    );
+  async exportarClientesPotenciales(
+    fechaInicio?: string,
+    fechaFin?: string,
+    idAsesor?: number,
+    etapas?: number[]
+  ): Promise<Buffer> {
+    try {
+      const rows = await this.leadRepository.exportarClientesPotenciales(
+        fechaInicio,
+        fechaFin,
+        idAsesor,
+        etapas
+      );
 
       // Máximos para columnas dinámicas (mínimos = los de la plantilla)
       const maxReg = Math.max(3, ...rows.map((r) => (r.registros ?? []).length));

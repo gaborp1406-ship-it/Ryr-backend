@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { DataSource } from 'typeorm';
-import { BotService } from './bot.service';
+import { BotService, DatosLead } from './bot.service';
 import { BotWaService } from './botwaservice'; // ajusta la ruta si tu archivo se llama distinto
 import { mapearCampos } from './formulario.util';
 
@@ -88,129 +88,138 @@ export class MetaLeadsService {
         }
     }
 
-    // ───────────────────────── flujo de un lead ─────────────────────────
 
-    private async procesarLead(ev: EventoLead) {
-        const permitidas = (process.env.META_PAGE_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-        if (permitidas.length && !permitidas.includes(ev.page_id)) {
-            this.logger.log(`Lead ${ev.leadgen_id} de la página ${ev.page_id}: fuera de META_PAGE_IDS, se ignora`);
-            return;
-        }
-        const ins = await this.dataSource.query(
-            `INSERT INTO meta_leads (leadgen_id, form_id, page_id, ad_id)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (leadgen_id) DO NOTHING
-             RETURNING id`,
-            [ev.leadgen_id, ev.form_id, ev.page_id, ev.ad_id],
-        );
-        if (!ins.length) {
-            this.logger.log(`Lead ${ev.leadgen_id} ya procesado: se ignora`);
-            return;
-        }
-        const id = ins[0].id;
-
-        try {
-            const lead = await this.obtenerLead(ev.leadgen_id);
-            const campos = mapearCampos(lead?.field_data ?? []);
-
-            // Log para ver exactamente qué preguntas trae el formulario y si el nombre se detectó
-            this.logger.log(
-                `Form ${ev.form_id} campos=[${(lead?.field_data ?? []).map((x: any) => x.name).join(', ')}] -> nombre=${campos.nombres ?? campos.nombreCompleto ?? 'NO'} tel=${campos.telefono ? 'sí' : 'NO'}`,
-            );
-
-            const idProyecto = await this.proyectoDelFormulario(ev.form_id);
-            const extra = {
-                created_time: lead?.created_time,
-                ad_name: lead?.ad_name,
-                campaign_name: lead?.campaign_name,
-                platform: lead?.platform,
-                email: campos.email,
-            };
-
-            // 0) Aviso tardío: Meta reintenta los webhooks por horas si el servidor no respondió a tiempo.
-            //    La plantilla solo sirve para leads recientes; uno viejo se deja registrado para trabajarlo a mano.
-            const maxEdadMin = Number(process.env.FORM_MAX_EDAD_MINUTOS ?? 30);
-            const edadMin = this.edadEnMinutos(lead?.created_time);
-            if (maxEdadMin > 0 && edadMin > maxEdadMin) {
-                await this.marcar(
-                    id,
-                    'EXPIRADO',
-                    `Aviso recibido ${Math.round(edadMin)} min después del formulario: no se envió plantilla`,
-                    lead,
-                    extra,
-                    undefined,
-                    campos.nombres ?? campos.nombreCompleto,
-                );
-                this.logger.warn(
-                    `Lead ${ev.leadgen_id}: llegó ${Math.round(edadMin)} min tarde, se ignora (sin plantilla ni tocar sesión)`,
-                );
-                return;
-            }
-
-            // 1) Se deja la sesión lista con lo que llenó el cliente. Si ya había escrito por WhatsApp
-            //    (el formulario llegó como mensaje), solo se le suman los datos y el proyecto del formulario.
-            const pre = await this.bot.precargarLeadFormulario({
-                ...campos,
-                telefono: campos.telefono ?? '',
-                idProyecto,
-                origen: 'formulario',
-                conservarSiActiva: true,
-            });
-            if (!pre) {
-                await this.marcar(id, 'SIN_TELEFONO', 'El formulario no trae un teléfono válido', lead, extra);
-                return;
-            }
-            if (!idProyecto) {
-                this.logger.warn(`Formulario ${ev.form_id} sin proyecto en bot_formulario_proyecto: ARIA preguntará el proyecto`);
-            }
-
-            await this.marcar(id, 'SESION_LISTA', null, lead, extra, pre.telefono, pre.datos.nombres ?? campos.nombreCompleto);
-
-            // 2) Si ya había una conversación activa, el cliente YA escribió: nunca se envía plantilla.
-            if (pre.reutilizada) {
-                await this.marcar(id, 'ATENDIDO_WSP', null);
-                this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): ya tenía conversación activa, no se envía plantilla`);
-                return;
-            }
-
-            // 3) Espera corta: Meta puede mandar el mensaje del formulario por WhatsApp antes o después de este aviso.
-            const espera = Number(process.env.FORM_ESPERA_WA_SEGUNDOS ?? 40);
-            if (espera > 0) await new Promise((r) => setTimeout(r, espera * 1000));
-
-            if (await this.yaEscribioPorWhatsapp(id, pre.idSesion, pre.telefono, edadMin)) {
-                await this.marcar(id, 'ATENDIDO_WSP', null);
-                this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): el cliente ya escribió por WhatsApp, no se envía plantilla`);
-                return;
-            }
-
-            // 4) No escribió: se le envía la plantilla de bienvenida (con el video del proyecto si la plantilla lo tiene)
-            const plantillaVideo = process.env.WA_TEMPLATE_FORMULARIO_VIDEO;
-            const videoUrl = idProyecto && plantillaVideo ? await this.bot.videoProyecto(idProyecto) : null;
-
-            // Última verificación justo antes de enviar (resolver el video toma tiempo)
-            if (await this.yaEscribioPorWhatsapp(id, pre.idSesion, pre.telefono, edadMin)) {
-                await this.marcar(id, 'ATENDIDO_WSP', null);
-                this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): el cliente escribió justo antes de enviar, no se envía plantilla`);
-                return;
-            }
-
-            await this.botWa.enviarPlantilla(
-                pre.telefono,
-                videoUrl ? plantillaVideo! : (process.env.WA_TEMPLATE_FORMULARIO || 'bienvenida_formulario'),
-                process.env.WA_TEMPLATE_IDIOMA || 'es',
-                [pre.primerNombre || 'cliente', pre.proyecto ?? 'nuestros proyectos'],
-                videoUrl ?? undefined,
-            );
-            if (videoUrl && pre.proyecto) await this.bot.marcarProyectoEnviado(pre.idSesion, pre.proyecto);
-
-            await this.marcar(id, 'PLANTILLA_ENVIADA', null);
-            this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}) -> plantilla enviada${videoUrl ? ' con video' : ''}`);
-        } catch (e: any) {
-            const msg = e?.response?.data?.error?.message ?? e?.message ?? 'error desconocido';
-            this.logger.error(`Lead ${ev.leadgen_id}: ${msg}`);
-            await this.marcar(id, 'ERROR', String(msg).slice(0, 500));
-        }
+  private async procesarLead(ev: EventoLead) {
+    // Solo los formularios que pertenecen a ESTE bot (bot_formulario_proyecto.bot_phone_id)
+    if (!(await this.formularioEsDeEsteBot(ev.form_id))) {
+        this.logger.log(`Lead ${ev.leadgen_id} (form ${ev.form_id}): no es de este bot, se ignora`);
+        return;
     }
+
+    const permitidas = (process.env.META_PAGE_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (permitidas.length && !permitidas.includes(ev.page_id)) {
+        this.logger.log(`Lead ${ev.leadgen_id} de la página ${ev.page_id}: fuera de META_PAGE_IDS, se ignora`);
+        return;
+    }
+
+    const ins = await this.dataSource.query(
+        `INSERT INTO meta_leads (leadgen_id, form_id, page_id, ad_id)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (leadgen_id) DO NOTHING
+         RETURNING id`,
+        [ev.leadgen_id, ev.form_id, ev.page_id, ev.ad_id],
+    );
+    if (!ins.length) {
+        this.logger.log(`Lead ${ev.leadgen_id} ya procesado: se ignora`);
+        return;
+    }
+    const id = ins[0].id;
+
+    try {
+        const lead = await this.obtenerLead(ev.leadgen_id);
+        const campos = mapearCampos(lead?.field_data ?? []);
+
+        // Log para ver exactamente qué preguntas trae el formulario y si el nombre se detectó
+        this.logger.log(
+            `Form ${ev.form_id} campos=[${(lead?.field_data ?? []).map((x: any) => x.name).join(', ')}] -> nombre=${campos.nombres ?? campos.nombreCompleto ?? 'NO'} tel=${campos.telefono ? 'sí' : 'NO'}`,
+        );
+
+        const idProyecto = await this.proyectoDelFormulario(ev.form_id);
+        const extra = {
+            created_time: lead?.created_time,
+            ad_name: lead?.ad_name,
+            campaign_name: lead?.campaign_name,
+            platform: lead?.platform,
+            email: campos.email,
+        };
+
+        // 0) Aviso tardío: Meta reintenta los webhooks por horas si el servidor no respondió a tiempo.
+        //    La plantilla solo sirve para leads recientes; uno viejo se deja registrado para trabajarlo a mano.
+        const maxEdadMin = Number(process.env.FORM_MAX_EDAD_MINUTOS ?? 30);
+        const edadMin = this.edadEnMinutos(lead?.created_time);
+        if (maxEdadMin > 0 && edadMin > maxEdadMin) {
+            await this.marcar(
+                id,
+                'EXPIRADO',
+                `Aviso recibido ${Math.round(edadMin)} min después del formulario: no se envió plantilla`,
+                lead,
+                extra,
+                undefined,
+                campos.nombres ?? campos.nombreCompleto,
+            );
+            this.logger.warn(
+                `Lead ${ev.leadgen_id}: llegó ${Math.round(edadMin)} min tarde, se ignora (sin plantilla ni tocar sesión)`,
+            );
+            return;
+        }
+
+        // 1) Se deja la sesión lista con lo que llenó el cliente. Si ya había escrito por WhatsApp
+        //    (el formulario llegó como mensaje), solo se le suman los datos y el proyecto del formulario.
+        const pre = await this.bot.precargarLeadFormulario({
+            ...campos,
+            telefono: campos.telefono ?? '',
+            idProyecto,
+            origen: 'formulario',
+            conservarSiActiva: true,
+        });
+        if (!pre) {
+            await this.marcar(id, 'SIN_TELEFONO', 'El formulario no trae un teléfono válido', lead, extra);
+            return;
+        }
+        if (!idProyecto) {
+            this.logger.warn(`Formulario ${ev.form_id} sin proyecto en bot_formulario_proyecto: ARIA preguntará el proyecto`);
+        }
+
+        await this.marcar(id, 'SESION_LISTA', null, lead, extra, pre.telefono, pre.datos.nombres ?? campos.nombreCompleto);
+
+        // 2) Si ya había una conversación activa, el cliente YA escribió: nunca se envía plantilla.
+        if (pre.reutilizada) {
+            await this.marcar(id, 'ATENDIDO_WSP', null);
+            this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): ya tenía conversación activa, no se envía plantilla`);
+            return;
+        }
+
+        // 3) Espera corta: Meta puede mandar el mensaje del formulario por WhatsApp antes o después de este aviso.
+        const espera = Number(process.env.FORM_ESPERA_WA_SEGUNDOS ?? 40);
+        if (espera > 0) await new Promise((r) => setTimeout(r, espera * 1000));
+
+        if (await this.yaEscribioPorWhatsapp(id, pre.idSesion, pre.telefono, edadMin)) {
+            await this.marcar(id, 'ATENDIDO_WSP', null);
+            this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): el cliente ya escribió por WhatsApp, no se envía plantilla`);
+            return;
+        }
+
+        // 4) No escribió: se le envía la plantilla de bienvenida (con el video del proyecto si la plantilla lo tiene)
+        const plantillaVideo = process.env.WA_TEMPLATE_FORMULARIO_VIDEO;
+        const videoUrl = idProyecto && plantillaVideo ? await this.bot.videoProyecto(idProyecto) : null;
+
+        // Última verificación justo antes de enviar (resolver el video toma tiempo)
+        if (await this.yaEscribioPorWhatsapp(id, pre.idSesion, pre.telefono, edadMin)) {
+            await this.marcar(id, 'ATENDIDO_WSP', null);
+            this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}): el cliente escribió justo antes de enviar, no se envía plantilla`);
+            return;
+        }
+
+        const plantilla = videoUrl ? plantillaVideo! : (process.env.WA_TEMPLATE_FORMULARIO || 'bienvenida_formulario_v3');
+        await this.botWa.enviarPlantilla(
+            pre.telefono,
+            plantilla,
+            process.env.WA_TEMPLATE_IDIOMA || 'es',
+            [pre.primerNombre || 'estimado cliente', pre.proyecto ?? 'nuestros proyectos'],
+            videoUrl ?? undefined,
+        );
+        if (videoUrl && pre.proyecto) await this.bot.marcarProyectoEnviado(pre.idSesion, pre.proyecto);
+
+        await this.marcar(id, 'PLANTILLA_ENVIADA', null);
+        this.logger.log(`Lead ${ev.leadgen_id} (${pre.telefono}) -> plantilla ${plantilla} enviada${videoUrl ? ' con video' : ''}`);
+    } catch (e: any) {
+        const msg = e?.response?.data?.error?.message ?? e?.message ?? 'error desconocido';
+        this.logger.error(`Lead ${ev.leadgen_id}: ${msg}`);
+        await this.marcar(id, 'ERROR', String(msg).slice(0, 500));
+    }
+}
+
+
 
     /** Minutos desde que el cliente llenó el formulario (0 si Meta no manda la fecha) */
     private edadEnMinutos(createdTime?: string): number {
@@ -270,6 +279,23 @@ export class MetaLeadsService {
             timeout: 15000,
         });
         return res.data;
+    }
+
+
+
+
+    private async formularioEsDeEsteBot(formId: string): Promise<boolean> {
+        const rows = await this.dataSource.query(
+            `SELECT bot_phone_id FROM bot_formulario_proyecto WHERE form_id = $1`,
+            [formId],
+        );
+        if (!rows.length) {
+            this.logger.warn(`Formulario ${formId} no está en bot_formulario_proyecto: se ignora (regístralo si es de este bot)`);
+            return false;
+        }
+        const dueno = String(rows[0].bot_phone_id ?? '').trim();
+        if (!dueno) return true;
+        return dueno === (process.env.WA_BOT_PHONE_NUMBER_ID ?? '').trim();
     }
 
     private async proyectoDelFormulario(formId: string): Promise<number | null> {

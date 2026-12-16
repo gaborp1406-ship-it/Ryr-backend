@@ -6,6 +6,7 @@ import {
     Get,
     Headers,
     HttpCode,
+    NotFoundException,
     Param,
     ParseIntPipe,
     Post,
@@ -27,6 +28,20 @@ export class BotController {
         if (esperada && llave !== esperada) throw new ForbiddenException('Llave inválida');
     }
 
+
+    private validarFecha(valor: string | undefined, campo: string): string | undefined {
+        if (!valor) return undefined;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(valor) || Number.isNaN(Date.parse(valor))) {
+            throw new BadRequestException(`"${campo}" debe tener el formato YYYY-MM-DD`);
+        }
+        return valor;
+    }
+    private rango(desde?: string, hasta?: string) {
+        const d = this.validarFecha(desde, 'desde');
+        const h = this.validarFecha(hasta, 'hasta');
+        if (d && h && d > h) throw new BadRequestException('"desde" no puede ser mayor que "hasta"');
+        return { desde: d, hasta: h };
+    }
     /**
      * Igual que validarLlave, pero OBLIGA a tener BOT_API_KEY: estos endpoints tocan el CRM y
      * muestran datos personales, así que no pueden quedar abiertos si olvidas definirla.
@@ -68,42 +83,51 @@ export class BotController {
 
     // ───────────────────────── reservaciones (leads de la noche) ─────────────────────────
 
-    /** Lista reservaciones por estado: PENDIENTE (por defecto) | DERIVADO | REVISAR | ERROR | DERIVANDO */
     @Get('reservaciones')
     listarReservaciones(
-        @Headers('x-bot-key') llave?: string,
         @Query('estado') estado = 'PENDIENTE',
         @Query('limite') limite = '100',
+        @Query('desde') desde?: string,
+        @Query('hasta') hasta?: string,
     ) {
-        this.validarLlaveEstricta(llave);
-        return this.botWa.listarReservaciones(estado, Number(limite));
+        const r = this.rango(desde, hasta);
+        return this.botWa.listarReservaciones(estado, Number(limite), r.desde, r.hasta);
     }
 
-    /**
-     * Deriva al CRM todas las reservaciones PENDIENTES (en orden de llegada).
-     * Body opcional: { "ids": [1, 2], "limite": 100 }. Si no hay asesores activos, se detiene.
-     */
     @Post('reservaciones/derivar')
     @HttpCode(200)
-    derivarReservaciones(
-        @Body() body: { ids?: number[]; limite?: number },
-        @Headers('x-bot-key') llave?: string,
-    ) {
-        this.validarLlaveEstricta(llave);
+    derivarReservaciones(@Body() body: { ids?: number[]; limite?: number }) {
         return this.botWa.derivarReservaciones({ ids: body?.ids, limite: body?.limite });
     }
 
-    /** Devuelve una reservación REVISAR / ERROR a PENDIENTE, después de corregirla */
     @Post('reservaciones/:id/reabrir')
     @HttpCode(200)
-    async reabrirReservacion(
-        @Param('id', ParseIntPipe) id: number,
-        @Headers('x-bot-key') llave?: string,
-    ) {
-        this.validarLlaveEstricta(llave);
+    async reabrirReservacion(@Param('id', ParseIntPipe) id: number) {
         if (!(await this.botWa.reabrirReservacion(id))) {
             throw new BadRequestException('La reservación no existe o no está en REVISAR / ERROR');
         }
         return { reabierta: true, id };
+    }
+
+    @Get('reclamos')
+    listarReclamos(
+        @Query('estado') estado = 'PENDIENTE',
+        @Query('limite') limite = '100',
+        @Query('desde') desde?: string,
+        @Query('hasta') hasta?: string,
+    ) {
+        const r = this.rango(desde, hasta);
+        return this.botWa.listarReclamos(estado, Number(limite), r.desde, r.hasta);
+    }
+
+    @Post('reclamos/:id/atender')
+    @HttpCode(200)
+    async atenderReclamo(@Param('id', ParseIntPipe) id: number) {
+        const r = await this.botWa.marcarReclamoAtendido(id);
+        if (!r.ok) {
+            if (r.motivo === 'NO_EXISTE') throw new NotFoundException('El reclamo no existe');
+            throw new BadRequestException('El reclamo ya estaba atendido');
+        }
+        return r;
     }
 }

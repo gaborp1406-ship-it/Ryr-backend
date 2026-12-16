@@ -22,6 +22,7 @@ import type { IActualizarLeadDniProyecto, IAsignarLeadsReservados, ICrearLead, I
 import { LeadsSemanalRyrQueryDto } from './dto.ts/leads-semanal-ryr.dto';
 import { CambiarProyectoPrincipalDto } from './dto.ts/CambiarProyectoPrincipalDto';
 import { GuardarInteresProyectosDto } from './dto.ts/InteresProyectoDto';
+import { RegistrarOrigenClienteDto } from './dto.ts/registrar-origen-cliente.dto';
 @Controller('lead')
 export class LeadController {
   constructor(private readonly leadService: LeadService) { }
@@ -41,7 +42,20 @@ export class LeadController {
   importarLeads(@Body() data: IImportarLeads) {
     return this.leadService.importarLeads(data);
   }
+  @Get(':idLead/origen')
+  @UseGuards(JwtAuthGuard)
+  obtenerOrigenCliente(@Param('idLead', ParseIntPipe) idLead: number) {
+    return this.leadService.obtenerOrigenCliente(idLead);
+  }
 
+  @Post(':idLead/origen')
+  @UseGuards(JwtAuthGuard)
+  registrarOrigenCliente(
+    @Param('idLead', ParseIntPipe) idLead: number,
+    @Body() body: RegistrarOrigenClienteDto,
+  ) {
+    return this.leadService.registrarOrigenCliente(idLead, body);
+  }
   @Get('semanal-ryr')
   @UseGuards(JwtAuthGuard)
   leadsSemanalRyr(@Query() query: LeadsSemanalRyrQueryDto) {
@@ -55,11 +69,11 @@ export class LeadController {
     return this.leadService.asignarLeadsReservados(data);
   }
 
-@Post('guardar-interes-proyectos')
-@UseGuards(JwtAuthGuard)
-guardarInteresProyectos(@Body() dto: GuardarInteresProyectosDto) {
-  return this.leadService.guardarInteresProyectos(dto);
-}
+  @Post('guardar-interes-proyectos')
+  @UseGuards(JwtAuthGuard)
+  guardarInteresProyectos(@Body() dto: GuardarInteresProyectosDto) {
+    return this.leadService.guardarInteresProyectos(dto);
+  }
 
   @Get('listar-diario/:id_trabajador')
   @UseGuards(JwtAuthGuard)
@@ -185,34 +199,34 @@ guardarInteresProyectos(@Body() dto: GuardarInteresProyectosDto) {
 
 
   @Get('exportar-clientes-potenciales')
-@UseGuards(JwtAuthGuard)
-async exportarClientesPotenciales(
-  @Query('fechaInicio') fechaInicio: string,
-  @Query('fechaFin') fechaFin: string,
-  @Query('idAsesor') idAsesor: string,
-  @Query('etapas') etapas: string | string[],
-  @Res() res: Response
-) {
-  // Acepta "1,2,4,5,6" o ?etapas=1&etapas=2
-  const etapasArr = (Array.isArray(etapas) ? etapas : (etapas ?? '').split(','))
-    .map((e) => Number(e.trim()))
-    .filter((n) => Number.isInteger(n));
+  @UseGuards(JwtAuthGuard)
+  async exportarClientesPotenciales(
+    @Query('fechaInicio') fechaInicio: string,
+    @Query('fechaFin') fechaFin: string,
+    @Query('idAsesor') idAsesor: string,
+    @Query('etapas') etapas: string | string[],
+    @Res() res: Response
+  ) {
+    // Acepta "1,2,4,5,6" o ?etapas=1&etapas=2
+    const etapasArr = (Array.isArray(etapas) ? etapas : (etapas ?? '').split(','))
+      .map((e) => Number(e.trim()))
+      .filter((n) => Number.isInteger(n));
 
-  const buffer = await this.leadService.exportarClientesPotenciales(
-    fechaInicio || undefined,
-    fechaFin || undefined,
-    idAsesor ? Number(idAsesor) : undefined,
-    etapasArr.length ? etapasArr : undefined
-  );
+    const buffer = await this.leadService.exportarClientesPotenciales(
+      fechaInicio || undefined,
+      fechaFin || undefined,
+      idAsesor ? Number(idAsesor) : undefined,
+      etapasArr.length ? etapasArr : undefined
+    );
 
-  res.set({
-    'Content-Type':
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'Content-Disposition': 'attachment; filename="clientes_potenciales.xlsx"',
-    'Content-Length': buffer.length,
-  });
-  res.end(buffer);
-}
+    res.set({
+      'Content-Type':
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="clientes_potenciales.xlsx"',
+      'Content-Length': buffer.length,
+    });
+    res.end(buffer);
+  }
 
   @Get('detalle/:id_lead')
   @UseGuards(JwtAuthGuard)

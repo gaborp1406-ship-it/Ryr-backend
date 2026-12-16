@@ -10,6 +10,8 @@ export class NotificacionesService {
     private readonly notificacionesGateway: NotificacionesGateway,
   ) {}
 
+
+  
   async crearYEmitir(data: ICrearNotificacion) {
     // 1. guardar en BD
     const notificacion = await this.notificacionesRepository.crear(data);
@@ -44,4 +46,7 @@ export class NotificacionesService {
   async marcarTodasLeidas(idAsesor: number) {
     return this.notificacionesRepository.marcarTodasLeidas(idAsesor);
   }
+
+
+  
 }
