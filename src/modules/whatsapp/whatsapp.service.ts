@@ -699,11 +699,11 @@ export class WhatsappService {
 
     // ───────────────────── conversación del trabajador con el CLIENTE ─────────────────────
 
-async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
-    const { idTrabajadorChat, soloLectura, asesor } = await this.resolverChat(idLead, idTrabajador);
+    async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
+        const { idTrabajadorChat, soloLectura, asesor } = await this.resolverChat(idLead, idTrabajador);
 
-    const mensajes = await this.dataSource.query(
-        `SELECT * FROM (
+        const mensajes = await this.dataSource.query(
+            `SELECT * FROM (
             SELECT m.id, m.direccion, m.tipo, m.contenido, m.estado, m.error, m.fecha_creacion,
                    m.media_mime, m.media_nombre, m.media_url,
                    (m.media_ruta IS NOT NULL) AS tiene_archivo
@@ -715,11 +715,11 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
           ORDER BY m.fecha_creacion DESC, m.id DESC
              LIMIT $3
          ) t ORDER BY fecha_creacion ASC, id ASC`,
-        [idLead, idTrabajadorChat, limite],
-    );
+            [idLead, idTrabajadorChat, limite],
+        );
 
-    const ventana = await this.dataSource.query(
-        `SELECT COALESCE(
+        const ventana = await this.dataSource.query(
+            `SELECT COALESCE(
             MAX(m.fecha_creacion) > timezone('America/Lima', now()) - interval '24 hours',
             false) AS abierta
            FROM com_leads l
@@ -730,16 +730,16 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
             AND m.direccion = 'ENTRANTE'
             AND m.id_numero_salida = n.id
           WHERE l.id = $1`,
-        [idLead, idTrabajadorChat],
-    );
+            [idLead, idTrabajadorChat],
+        );
 
-    return {
-        ventana_abierta: ventana[0]?.abierta ?? false,
-        solo_lectura: soloLectura,
-        asesor,
-        mensajes,
-    };
-}
+        return {
+            ventana_abierta: ventana[0]?.abierta ?? false,
+            solo_lectura: soloLectura,
+            asesor,
+            mensajes,
+        };
+    }
 
     // ───────────────────── webhook (Meta -> CRM) ─────────────────────
 
@@ -800,22 +800,22 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
 
 
     private async resolverChat(idLead: number, idTrabajador: number) {
-    const rows = await this.dataSource.query(
-        `SELECT l.id_asesor, t.nombre_abrev AS asesor
+        const rows = await this.dataSource.query(
+            `SELECT l.id_asesor, t.nombre_abrev AS asesor
            FROM com_leads l
       LEFT JOIN per_trabajador t ON t.id = l.id_asesor
           WHERE l.id = $1`,
-        [idLead],
-    );
-    const lead = rows[0];
-    if (!lead) throw new NotFoundException('Lead no encontrado');
+            [idLead],
+        );
+        const lead = rows[0];
+        if (!lead) throw new NotFoundException('Lead no encontrado');
 
-    const idAsesor = Number(lead.id_asesor);
-    if (idAsesor && idAsesor !== idTrabajador && (await this.esSupervisor(idTrabajador))) {
-        return { idTrabajadorChat: idAsesor, soloLectura: true, asesor: lead.asesor as string | null };
+        const idAsesor = Number(lead.id_asesor);
+        if (idAsesor && idAsesor !== idTrabajador && (await this.esSupervisor(idTrabajador))) {
+            return { idTrabajadorChat: idAsesor, soloLectura: true, asesor: lead.asesor as string | null };
+        }
+        return { idTrabajadorChat: idTrabajador, soloLectura: false, asesor: null };
     }
-    return { idTrabajadorChat: idTrabajador, soloLectura: false, asesor: null };
-}
     private extraerContenido(msg: any): { tipo: string; contenido: string } {
         const tipo = msg.type;
         switch (tipo) {
@@ -843,6 +843,29 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
         }
     }
 
+    private async buscarLeadExistente(
+        idAsesor: number | string,
+        telefonoWa: string,
+    ): Promise<{ idLead: string; idCliente: string } | null> {
+        const ultimos9 = this.normalizarTelefono(telefonoWa).slice(-9);
+
+        const leads = await this.dataSource.query(
+            `SELECT l.id, l.id_cliente
+           FROM com_leads l
+           JOIN com_clientes c ON c.id = l.id_cliente
+          WHERE l.id_asesor = $1
+            AND l.estado = 1
+            AND RIGHT(regexp_replace(COALESCE(c.telefono,''), '\\D', '', 'g'), 9) = $2
+       ORDER BY l.id DESC
+          LIMIT 1`,
+            [idAsesor, ultimos9],
+        );
+
+        return leads[0]
+            ? { idLead: leads[0].id, idCliente: leads[0].id_cliente }
+            : null;
+    }
+
     private async procesarEntrante(phoneNumberId: string, msg: any, nombrePerfil?: string) {
         // 1) ¿A qué asesor pertenece el número que recibió el mensaje?
         const numeros = await this.dataSource.query(
@@ -856,10 +879,15 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
             return;
         }
 
-        // 2) Buscar (o crear) el lead de ese cliente con ese asesor
-        const { idLead, idCliente } = await this.buscarOCrearLead(numero.id_trabajador, msg.from, nombrePerfil);
+        // 2) Solo buscar el lead existente, NUNCA crear cliente ni lead
+        const encontrado = await this.buscarLeadExistente(numero.id_trabajador, msg.from);
+        if (!encontrado) {
+            this.logger.debug(`Entrante de ${msg.from}: no hay lead activo con el asesor, se ignora`);
+            return;
+        }
+        const { idLead, idCliente } = encontrado;
 
-        // 3) Guardar el mensaje (si trae archivo, se descarga de Meta y se guarda en el servidor)
+        // 3) Guardar el mensaje (si trae archivo, se descarga de Meta y se guarda en Supabase)
         const { tipo, contenido } = this.extraerContenido(msg);
         let texto = contenido;
         let media: MediaGuardada | undefined;
@@ -878,11 +906,7 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
                     mime,
                 );
 
-                media = {
-                    ruta,
-                    mime,
-                    nombre,
-                };
+                media = { ruta, mime, nombre };
             } catch (e: any) {
                 this.logger.error(`No se pudo descargar el archivo entrante: ${e.message}`);
                 texto = texto || `[${tipo}]`;
@@ -902,11 +926,42 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
         });
 
         // Si es un duplicado (ON CONFLICT DO NOTHING) no devuelve fila: no se notifica
-       if (guardado) {
-    await this.notificarRespuesta(numero.id_trabajador, idLead, idCliente);
-}
-
+        if (guardado) {
+            await this.notificarRespuesta(numero.id_trabajador, idLead, idCliente);
+        }
     }
+
+
+
+    async contarNoLeidos(idLead: number, idTrabajador: number): Promise<number> {
+        const r = await this.dataSource.query(
+            `SELECT COUNT(*)::int AS no_leidos
+           FROM com_lead_mensajes m
+           JOIN trabajador_numero_salida n
+             ON n.id = m.id_numero_salida
+            AND n.id_trabajador = $2 AND n.activo = true
+      LEFT JOIN com_lead_chat_lectura r
+             ON r.id_lead = $1 AND r.id_trabajador = $2
+          WHERE m.id_cliente = (SELECT id_cliente FROM com_leads WHERE id = $1)
+            AND m.direccion = 'ENTRANTE'
+            AND m.fecha_creacion > COALESCE(r.ultimo_leido, '-infinity'::timestamp)`,
+            [idLead, idTrabajador],
+        );
+        return r[0]?.no_leidos ?? 0;
+    }
+
+    async marcarLeido(idLead: number, idTrabajador: number) {
+        const { soloLectura } = await this.resolverChat(idLead, idTrabajador);
+        if (soloLectura) return;
+        await this.dataSource.query(
+            `INSERT INTO com_lead_chat_lectura (id_lead, id_trabajador, ultimo_leido)
+         VALUES ($1, $2, timezone('America/Lima', now()))
+         ON CONFLICT (id_lead, id_trabajador)
+         DO UPDATE SET ultimo_leido = EXCLUDED.ultimo_leido`,
+            [idLead, idTrabajador],
+        );
+    }
+
     /** Evita una notificación por cada mensaje si el cliente escribe varios seguidos */
     private ultimaNotif = new Map<number, number>();
     private readonly NOTIF_COOLDOWN_MS = 2 * 60_000;
@@ -915,7 +970,7 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
         idAsesor: number | string,
         idLead: number | string,
         idCliente: number | string,
-       
+
     ) {
         try {
             const lead = Number(idLead);
@@ -941,6 +996,7 @@ async obtenerConversacion(idLead: number, idTrabajador: number, limite = 200) {
             this.logger.error(`No se pudo notificar la respuesta: ${e.message}`);
         }
     }
+
 
 
 

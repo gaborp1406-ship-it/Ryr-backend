@@ -227,4 +227,15 @@ export class WhatsappController {
         });
         return new StreamableFile(stream);
     }
+
+    @Get('leads/:idLead/no-leidos')
+    async noLeidos(@Param('idLead') idLead: string, @Headers('x-id-trabajador') idTrab: string) {
+        return { no_leidos: await this.whatsappService.contarNoLeidos(+idLead, +idTrab) };
+    }
+
+    @Post('leads/:idLead/leido')
+    async leido(@Param('idLead') idLead: string, @Headers('x-id-trabajador') idTrab: string) {
+        await this.whatsappService.marcarLeido(+idLead, +idTrab);
+        return { ok: true };
+    }
 }

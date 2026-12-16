@@ -324,7 +324,7 @@ export class LeadRepository {
       await this.dataSource.query(
         `
       SELECT *
-      FROM com_listar_clientes_potenciales_v2(
+      FROM com_listar_clientes_potenciales_v3(
         $1,
         $2,
         $3,
