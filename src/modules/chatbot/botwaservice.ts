@@ -101,10 +101,22 @@ export class BotWaService {
                 const value = change?.value;
                 if (change?.field !== 'messages') continue; // ignora echoes y otros campos
                 if (value?.metadata?.phone_number_id !== this.botPhoneId) continue;
+for (const msg of value.messages ?? []) {
+    // Solo mensajes recientes: lo que Meta reentrega horas después se descarta
+    const maxEdadMin = Number(process.env.BOT_MAX_EDAD_MENSAJE_MIN ?? 10);
+    const activoDesde = Date.parse(process.env.BOT_ACTIVO_DESDE ?? '') || 0;
+    const tsMs = Number(msg?.timestamp) * 1000;
+    if (Number.isFinite(tsMs)) {
+        const viejo = Date.now() - tsMs > maxEdadMin * 60_000;
+        const anterior = tsMs < activoDesde;
+        if (viejo || anterior) {
+            this.logger.warn(`Mensaje ${msg?.id} de ${msg?.from ?? '-'} ignorado por antiguo (${Math.round((Date.now() - tsMs) / 60000)} min)`);
+            continue;
+        }
+    }
 
-                for (const msg of value.messages ?? []) {
-                    // Con username de WhatsApp, Meta puede no mandar el teléfono: se usa el BSUID
-                    const id = this.idRemitente(msg, value);
+    const id = this.idRemitente(msg, value);
+
                     if (!id) {
                         this.logger.warn(`Mensaje sin identificador de remitente: ${JSON.stringify(msg).slice(0, 300)}`);
                         continue;
@@ -200,13 +212,25 @@ export class BotWaService {
         return /^\d{9,15}$/.test(id);
     }
 
-    private yaProcesado(id: string): boolean {
-        const ahora = Date.now();
-        for (const [k, t] of this.vistos) if (ahora - t > 3_600_000) this.vistos.delete(k);
-        if (this.vistos.has(id)) return true;
-        this.vistos.set(id, ahora);
-        return false;
+private async yaProcesado(id: string): Promise<boolean> {
+    if (this.vistos.has(id)) return true;
+    this.vistos.set(id, Date.now());
+    try {
+        const r = await this.dataSource.query(
+            `INSERT INTO bot_wamid_procesado (wamid) VALUES ($1)
+             ON CONFLICT (wamid) DO NOTHING RETURNING wamid`,
+            [id],
+        );
+        if (!r.length) return true; // ya estaba: es una reentrega
+        // limpieza ocasional
+        if (Math.random() < 0.01) {
+            void this.dataSource.query(`DELETE FROM bot_wamid_procesado WHERE fecha < now() - interval '7 days'`).catch(() => undefined);
+        }
+    } catch (e: any) {
+        this.logger.warn(`No se pudo registrar el wamid ${id}: ${e?.message}`);
     }
+    return false;
+}
 
     // ───────────────────────── flujo ─────────────────────────
 
@@ -218,7 +242,7 @@ export class BotWaService {
         let msgSinTexto: any;
 
         for (const msg of msgs) {
-            if (!msg?.id || this.yaProcesado(msg.id)) continue;
+            if (!msg?.id || (await this.yaProcesado(msg.id))) continue;
 
             // Reacciones, eventos del sistema, bienvenida del anuncio...: no son un mensaje para contestar
             if (TIPOS_SIN_RESPUESTA.includes(msg.type)) {
