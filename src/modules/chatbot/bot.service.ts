@@ -230,13 +230,12 @@ const PATRON_AVISO_AUTOMATICO = /complet[eo]\s+el\s+formulario/;
  * `n` llega como ", Gabriel" (o "" si no se conoce el nombre). No se vuelve a derivar ni a crear lead.
  */
 const RESPUESTAS_DETALLE: ((n: string) => string)[] = [
-    (n) => `Entiendo su consulta${n}. Voy a dejarla registrada para que un asesor le brinde, en detalle, toda la información que necesita. Si desea conocer otro proyecto, solo indíqueme cuál.`,
-    (n) => `Con gusto${n}. Esa información se la dará el asesor que tiene su solicitud, quien se comunicará con usted a la brevedad. Si le interesa otro proyecto, dígame cuál.`,
-    (n) => `Comprendo${n}. Dejo anotada su consulta para que el asesor la resuelva con todo el detalle cuando se comunique con usted. Si desea información de otro proyecto, estoy para ayudarle.`,
-    (n) => `Gracias por su consulta${n}. Ya la registré para que el asesor le dé la información completa. Si desea ver otro proyecto, indíqueme cuál.`,
-    (n) => `Tomo su consulta${n} para que el asesor la vea directamente con usted. Si le interesa otro proyecto, con gusto le ayudo.`,
+    (n) => `Entiendo su consulta${n}. Voy a dejarla registrada para que un asesor le brinde, en detalle, toda la información que necesita.`,
+    (n) => `Con gusto${n}. Esa información se la dará el asesor que tiene su solicitud, quien se comunicará con usted a la brevedad.`,
+    (n) => `Comprendo${n}. Dejo anotada su consulta para que el asesor la resuelva con todo el detalle cuando se comunique con usted.`,
+    (n) => `Gracias por su consulta${n}. Ya la registré para que el asesor le dé la información completa.`,
+    (n) => `Tomo su consulta${n} para que el asesor la vea directamente con usted.`,
 ];
-
 /** El cliente insiste en que SEA EL BOT quien le dé el dato (precio, metraje...) */
 const RESPUESTAS_NO_PUEDO: ((n: string) => string)[] = [
     (n) => `Lo lamento mucho${n}, no puedo brindarle esa información. Nuestros asesores se comunicarán con usted lo antes posible para resolver todas sus consultas.`,
