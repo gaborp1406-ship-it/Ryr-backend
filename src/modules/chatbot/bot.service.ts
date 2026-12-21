@@ -184,20 +184,6 @@ const RESPUESTAS_RECHAZO = [
     'Sin problema, lo dejamos así. Continuemos.',
 ];
 
-const RESPUESTAS_POST_DERIVACION = [
-    'Ya registré su solicitud. El asesor se comunicará con usted y podrá coordinar ese detalle directamente con él. Si desea información de otro proyecto, indíqueme cuál.',
-    'Su solicitud ya está registrada. Ese detalle se lo podrá dar el asesor cuando se comunique con usted. Si le interesa otro proyecto, con gusto le ayudo.',
-    'Entiendo su consulta. Para darle la información correcta, el asesor la verá directamente con usted en su llamada o mensaje. Si desea conocer otro proyecto, solo indíqueme cuál.',
-    'Esa consulta quedó en manos del asesor, quien se comunicará con usted a la brevedad. Si necesita información de otro proyecto, estoy para ayudarle.',
-    'Con gusto. El asesor que tiene su solicitud le resolverá ese punto en cuanto se contacte con usted. Si desea ver otro proyecto, dígame cuál.',
-];
-/** Respuestas a reclamos (se guardan en bot_reclamos para que una persona los atienda) */
-const RESPUESTA_RECLAMO_SIN_CONTACTO =
-    'Lamento mucho lo sucedido. Voy a reportarlo para que otra persona del equipo se comunique con usted a la brevedad.';
-const RESPUESTA_RECLAMO_MOLESTIA =
-    'Lamento mucho que haya tenido esa experiencia. Voy a reportar su caso para que una persona del equipo se comunique con usted a la brevedad.';
-const RESPUESTA_RECLAMO_REPETIDO =
-    'Ya reporté su caso. Una persona del equipo se comunicará con usted a la brevedad.';
 
 /** Horario de atención de los asesores (hora de Perú) */
 const HORARIO_TEXTO = 'de lunes a sábado de 9:00 a. m. a 8:00 p. m., y los domingos de 9:30 a. m. a 6:30 p. m.';
@@ -231,23 +217,72 @@ const PATRONES_SIN_CONTACTO: RegExp[] = [
     /\b(sigo|seguimos)\s+esperando\b/,
     /\b(aun|todavia)\s+no\s+(se\s+)?(me\s+)?(llaman|llamaron|llamado|contactan|contactaron|comunican|comunicaron|responden|respondieron)\b/,
     /\bno\s+he\s+recibido\s+(ninguna\s+)?(llamada|respuesta|mensaje)\b/,
+    /\bnadie\s+(se\s+)?(me\s+)?(habla|hablo|llama|contacta|escribe|responde|contesta|atiende|comunica)\b/,
+    /\bno\s+(se\s+)?(me\s+)?(hablan|hablaron|llaman|contactan|escriben|responden|contestan|atienden|comunican)\b/,
 ];
 const PATRON_MOLESTIA =
     /\b(estaf\w*|fraude\w*|fraudulent\w*|ladron\w*|sinverguenza\w*|verguenza|mentira\w*|mentiroso\w*|engano|enganar|enganado|enganada|enganaron|enganan|sospechos\w*|denunci\w*|indecopi|reclamo\w*|queja\w*|pesimo|pesima|abusivo\w*|abuso|burla\w*|incompetente\w*)\b/;
 
 /** Aviso automático que Meta manda al abrir el chat desde un formulario/anuncio ("Completé el formulario...") */
 const PATRON_AVISO_AUTOMATICO = /complet[eo]\s+el\s+formulario/;
+/**
+ * Cliente ya derivado que hace una consulta de detalle (precios, metraje, financiamiento...).
+ * `n` llega como ", Gabriel" (o "" si no se conoce el nombre). No se vuelve a derivar ni a crear lead.
+ */
+const RESPUESTAS_DETALLE: ((n: string) => string)[] = [
+    (n) => `Entiendo su consulta${n}. Voy a dejarla registrada para que un asesor le brinde, en detalle, toda la información que necesita. Si desea conocer otro proyecto, solo indíqueme cuál.`,
+    (n) => `Con gusto${n}. Esa información se la dará el asesor que tiene su solicitud, quien se comunicará con usted a la brevedad. Si le interesa otro proyecto, dígame cuál.`,
+    (n) => `Comprendo${n}. Dejo anotada su consulta para que el asesor la resuelva con todo el detalle cuando se comunique con usted. Si desea información de otro proyecto, estoy para ayudarle.`,
+    (n) => `Gracias por su consulta${n}. Ya la registré para que el asesor le dé la información completa. Si desea ver otro proyecto, indíqueme cuál.`,
+    (n) => `Tomo su consulta${n} para que el asesor la vea directamente con usted. Si le interesa otro proyecto, con gusto le ayudo.`,
+];
+
+/** El cliente insiste en que SEA EL BOT quien le dé el dato (precio, metraje...) */
+const RESPUESTAS_NO_PUEDO: ((n: string) => string)[] = [
+    (n) => `Lo lamento mucho${n}, no puedo brindarle esa información. Nuestros asesores se comunicarán con usted lo antes posible para resolver todas sus consultas.`,
+    (n) => `Le pido disculpas${n}, no cuento con ese detalle. El asesor que tiene su solicitud se comunicará con usted lo antes posible y se lo dará con toda la información.`,
+    (n) => `Lamento no poder ayudarle con ese dato${n}. Nuestros asesores se comunicarán con usted lo antes posible para brindarle lo que necesita.`,
+];
+
+/** Respuestas a reclamos (se guardan en bot_reclamos para que una persona los atienda) */
+const respuestaReclamoSinContacto = (n: string) =>
+    `Lamento mucho lo sucedido${n}. Voy a registrar su caso para que una persona del equipo se comunique con usted lo antes posible.`;
+const respuestaReclamoMolestia = (n: string) =>
+    `Lamento mucho que haya tenido esa experiencia${n}. Voy a registrar su caso para que una persona del equipo se comunique con usted lo antes posible.`;
+const respuestaReclamoRepetido = (n: string) =>
+    `Ya registré su caso${n}. Una persona del equipo se comunicará con usted lo antes posible.`;
 
 /**
- * Un reconocimiento de la IA que contenga esto se descarta (el sistema ya hace la pregunta completa):
- * explicaciones de opciones ("es opcional", "no hay problema", "si te da igual"), "por último" y cualquier tuteo.
+ * Consultas que NO son un proyecto nuevo (precios, metraje, etc. se responden con RESPUESTAS_DETALLE).
+ * Solo se abre una sesión nueva si pide otro proyecto / otra zona / más proyectos, o nombra un proyecto que aún no tiene.
  */
+const PATRON_NUEVA_CONSULTA =
+    /\b(otro|otra|otros|otras)\s+(proyecto|proyectos|departamento|departamentos|zona|zonas|opcion|opciones)\b|\b(mas|que|cuales|todos\s+los|los\s+demas)\s+proyectos\b|\b(tambien|ademas)\s+(me\s+)?(interesa|interesan|quiero|quisiera)\b/;
+
+/** El cliente exige que el bot (no el asesor) le dé el dato: "quiero que tú me digas", "usted me dice" */
+const PATRON_EXIGE_RESPUESTA =
+    /\b(quiero|necesito|exijo)\s+que\s+(tu|usted|ud|ustedes)?\s*me\s+(digas|digan|diga|informes|informen|informe|des|den|de|respondas|respondan|responda|cuentes|cuenten|pases|pasen|confirmes|confirmen)\b|\b(tu|usted|ud)\s+(me\s+)?(dices|dice|digas|diga|das|da|pasas|pasa|informas|informa)\b|\b(tu|usted|ud)\s+no\s+(sabes|sabe)\b|\b(por\s+que|porque)\s+no\s+me\s+(dices|dice|das|da|informas|informa|respondes|responde)\b|\bno\s+(quiero|deseo)\s+(esperar|que\s+me\s+llamen|hablar\s+con\s+(un\s+)?asesor)\b/;
+
+const PATRON_TRABAJO =
+    /\b(busco|buscando|necesito|requiero)\s+(un\s+)?(trabajo|empleo|chamba|oportunidad\s+laboral)\b|\b(quiero|quisiera|deseo|me\s+gustaria)\s+trabajar\s+(con|en|para)\s+(ustedes|su\s+empresa|la\s+empresa)\b|\b(oferta|ofertas|oportunidad|oportunidades|convocatoria|convocatorias)\s+(laboral|laborales|de\s+trabajo|de\s+empleo|de\s+personal)\b|\bpostul\w*\s+(a|al|para)\s+(un\s+|el\s+)?(trabajo|empleo|puesto|cargo|vacante)\b|\b(vacante|vacantes|practicante|practicantes)\b|\bpracticas\s+(pre\s*)?profesionales\b|\b(cv|curriculum|curriculo|hoja\s+de\s+vida)\b|\brecursos\s+humanos\b|\brrhh\b|\bestan\s+(contratando|reclutando)\b/;
+
+const PATRON_PROVEEDOR =
+    /\b(crm|chatbots?|software|erp|automatizacion|automatizar|inteligencia\s+artificial|marketing\s+digital|community\s+manager|(creacion|desarrollo|diseno)\s+(de\s+)?(paginas?|sitios?)\s+web|desarrollo\s+(de\s+software|de\s+apps?)|agencia\s+de\s+(marketing|publicidad)|call\s+center)\b|\b(ofrecemos|ofrezco|ofrecerle|ofrecerles|ofrecer\s+(nuestro|nuestra|nuestros|nuestras)|brindamos\s+servicios|brindo\s+servicios|nuestros?\s+servicios?|presentarles?\s+(nuestro|nuestra)|somos\s+una\s+empresa\s+(de|dedicada)|soy\s+proveedor)\b/;
+
+type TipoOtroContacto = 'TRABAJO' | 'PROVEEDOR';
+
+/** Palabras que NO son un nombre aunque vengan después de "soy" / "habla" (ya sin tildes y en minúsculas) */
+const NOMBRES_NO_VALIDOS = new Set([
+    'de', 'del', 'la', 'el', 'los', 'las', 'un', 'una', 'uno', 'parte', 'representante', 'asesor', 'asesora',
+    'gerente', 'ejecutivo', 'ejecutiva', 'encargado', 'encargada', 'estudiante', 'ingeniero', 'ingeniera',
+    'arquitecto', 'arquitecta', 'abogado', 'abogada', 'contador', 'contadora', 'vendedor', 'vendedora',
+    'consultor', 'consultora', 'director', 'directora', 'desarrollador', 'desarrolladora', 'nuevo', 'nueva',
+    'interesado', 'interesada', 'proveedor', 'proveedora', 'persona', 'empresa', 'publicista', 'tecnico',
+    'tecnica', 'profesional', 'trabajador', 'trabajadora', 'hola', 'buenas', 'buenos', 'muy', 'cliente',
+]);
 const PATRON_ACK_PROHIBIDO =
     /\b(opcional|problema|inconveniente|prefieres?|prefiera|da igual|mas de uno|ultimo|ultima|tu|tus|te|ti|contigo|quieres|puedes|tienes|buscas|piensas|cuentas|necesitas|estas|dime|dices|indicas|comparte|compartes)\b/;
 
-/** Palabras que indican una consulta nueva (otro proyecto, información, precios...) */
-const PATRON_NUEVA_CONSULTA =
-    /\b(informacion|info|proyectos?|departamentos?|dptos?|deptos?|cotizacion|cotizar|precios?|catalogo|interesa|interesan|interesaria|zona|zonas)\b|\b(otro|otra|otros|otras)\s+(proyecto|proyectos|departamento|departamentos|zona|zonas|opcion|opciones)\b/;
 
 @Injectable()
 export class BotService {
@@ -336,6 +371,19 @@ export class BotService {
             return this.atenderReclamo(telefono, texto, tipoReclamo, previa);
         }
 
+
+
+        const datosPrevios = this.normalizarDatos(previa?.datos);
+        const yaEsCliente = !!(
+            datosPrevios.proyectos?.length || datosPrevios.ubicacion || datosPrevios.dormitorios || datosPrevios.presupuesto
+        );
+        if (!proyectoReferido && !yaEsCliente) {
+            const tipoOtro = this.detectarContactoOtro(texto);
+            if (tipoOtro) {
+                return this.atenderContactoOtro(texto, tipoOtro, previa);
+            }
+        }
+
         const derivadaPrevia = !!previa && previa.estado !== 'recopilando';
 
         // Cliente ya derivado que solo agradece o se despide ("gracias", "ok", 👍): un cierre y nada más.
@@ -356,8 +404,12 @@ export class BotService {
             ? proyectoReferido
             : undefined;
 
-        if (previa && derivadaPrevia && previa.en_ventana && !this.pideNuevaConsulta(texto, proyectos, referidoNuevo)) {
-            const respuesta = this.respuestaPostDerivacion(previa.historial);
+        if (previa && derivadaPrevia && previa.en_ventana && !this.pideNuevaConsulta(texto, proyectos, referidoNuevo, yaTenia)) {
+            const respuesta = this.respuestaPostDerivacion(
+                previa.historial,
+                this.primerNombre(previa.datos),
+                PATRON_EXIGE_RESPUESTA.test(this.limpiarParaPatrones(texto)),
+            );
             await this.anotarHistorial(previa, texto, respuesta);
             return this.respuestaFija(previa, respuesta);
         }
@@ -698,20 +750,28 @@ export class BotService {
 
 
     /**
- * Elige la respuesta post-derivación: la primera de la lista que aún no se le dijo al cliente.
- * Si ya se usaron todas, elige una distinta de la última que recibió.
- */
-    private respuestaPostDerivacion(historial: unknown): string {
+     * Respuesta para un cliente ya derivado que hace otra consulta (precios, metraje...).
+     * `exige` = insiste en que el bot le dé el dato. Se rota para no repetir la misma frase.
+     */
+    private respuestaPostDerivacion(historial: unknown, nombre: string, exige: boolean): string {
+        const n = nombre ? `, ${nombre}` : '';
+        const lista = (exige ? RESPUESTAS_NO_PUEDO : RESPUESTAS_DETALLE).map((f) => f(n));
+
         const h = Array.isArray(historial) ? (historial as MensajeBot[]) : [];
         const dichas = h.filter((m) => m?.role === 'assistant').map((m) => String(m.content ?? ''));
 
-        const nuevas = RESPUESTAS_POST_DERIVACION.filter((r) => !dichas.some((d) => d.includes(r)));
+        const nuevas = lista.filter((r) => !dichas.some((d) => d.includes(r)));
         if (nuevas.length) return nuevas[0];
 
         const ultima = dichas[dichas.length - 1] ?? '';
-        const opciones = RESPUESTAS_POST_DERIVACION.filter((r) => !ultima.includes(r));
-        const lista = opciones.length ? opciones : RESPUESTAS_POST_DERIVACION;
-        return lista[Math.floor(Math.random() * lista.length)];
+        const opciones = lista.filter((r) => !ultima.includes(r));
+        const base = opciones.length ? opciones : lista;
+        return base[Math.floor(Math.random() * base.length)];
+    }
+
+    /** Primer nombre del cliente según los datos guardados ('' si no lo dio) */
+    private primerNombre(datos: unknown): string {
+        return String(this.normalizarDatos(datos).nombres ?? '').trim().split(/\s+/)[0] ?? '';
     }
     /**
      * Guarda lo que dijo el cliente y la respuesta en el historial de la sesión ya derivada.
@@ -747,20 +807,27 @@ export class BotService {
     }
 
     /**
-     * ¿Un cliente ya derivado (dentro de la ventana) pide algo nuevo? Entonces sí se abre una sesión.
-     * Sí: viene de un anuncio (de otro proyecto), nombra un proyecto, o pide información / precios / otro proyecto / otra zona.
+     * ¿Un cliente ya derivado (dentro de la ventana) pide algo NUEVO? Solo entonces se abre otra sesión.
+     * Sí: viene de un anuncio de otro proyecto, nombra un proyecto que aún no tiene, o pide otro proyecto / otra zona / más proyectos.
+     * No: precios, metraje, financiamiento, entrega... (eso lo ve el asesor; se responde con RESPUESTAS_DETALLE).
      */
-    private pideNuevaConsulta(texto: string, proyectos: Proyecto[], proyectoReferido?: string): boolean {
+    private pideNuevaConsulta(
+        texto: string,
+        proyectos: Proyecto[],
+        proyectoReferido?: string,
+        yaTenia: string[] = [],
+    ): boolean {
         if (proyectoReferido) return true;
         const t = this.limpiarParaPatrones(texto);
         if (!t) return false;
         const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const nombraProyecto = proyectos.some((p) => {
+        const nombraProyectoNuevo = proyectos.some((p) => {
             if (this.esProyectoTodos(p.nombre)) return false;
+            if (yaTenia.includes(this.sinTildes(p.nombre))) return false; // ya lo tenía registrado
             const n = this.limpiarParaPatrones(p.nombre);
             return !!n && new RegExp(`(^|\\s)${esc(n)}(\\s|$)`).test(t);
         });
-        return nombraProyecto || PATRON_NUEVA_CONSULTA.test(t);
+        return nombraProyectoNuevo || PATRON_NUEVA_CONSULTA.test(t);
     }
 
     /**
@@ -774,11 +841,13 @@ export class BotService {
         previa?: FilaSesion,
     ): Promise<RespuestaBot> {
         const nuevo = await this.registrarReclamo(telefono, tipo, texto, previa);
+        const nombre = this.primerNombre(previa?.datos);
+        const n = nombre ? `, ${nombre}` : '';
         const respuesta = !nuevo
-            ? RESPUESTA_RECLAMO_REPETIDO
+            ? respuestaReclamoRepetido(n)
             : tipo === 'SIN_CONTACTO'
-                ? RESPUESTA_RECLAMO_SIN_CONTACTO
-                : RESPUESTA_RECLAMO_MOLESTIA;
+                ? respuestaReclamoSinContacto(n)
+                : respuestaReclamoMolestia(n);
 
         // En una sesión derivada se deja constancia; en una sesión en curso no se toca el historial (no altera el flujo)
         if (previa && previa.estado !== 'recopilando') {
@@ -847,6 +916,63 @@ export class BotService {
         return true;
     }
 
+
+    // ───────────────────────── trabajo y proveedores (solo se responde, no se registra) ─────────────────────────
+
+    /** ¿Busca trabajo o ofrece un servicio/herramienta? (sobre el texto limpio) */
+    private detectarContactoOtro(texto: string): TipoOtroContacto | null {
+        const t = this.limpiarParaPatrones(texto);
+        if (!t) return null;
+        if (PATRON_TRABAJO.test(t)) return 'TRABAJO';
+        // Si dice que busca/quiere un departamento, es un cliente aunque mencione "software" o similar
+        const buscaComprar =
+            /\b(busco|buscando|quiero|quisiera|necesito|me\s+interesa|interesado|interesada)\b.*\b(departamentos?|depas?|dptos?|vivienda|inmueble)\b|\bcomprar\b/.test(t);
+        if (PATRON_PROVEEDOR.test(t) && !buscaComprar) return 'PROVEEDOR';
+        return null;
+    }
+
+    /**
+     * Nombre que la persona dijo en el mensaje: "me llamo Carlos", "mi nombre es Carlos", "Soy Carlos", "Habla Carlos".
+     * Con "soy" / "habla" se exige mayúscula inicial, para no confundir "soy ingeniero" con un nombre.
+     */
+    private extraerNombreMensaje(texto: string): string {
+        const patrones = [
+            /(?:^|[^\p{L}])(?:me\s+llamo|mi\s+nombre\s+es|mi\s+nombre)\s+(\p{L}[\p{L}'’-]+)/iu,
+            /(?:^|[^\p{L}])(?:[Ss]oy|[Hh]abla|[Ll]es?\s+saluda)\s+(\p{Lu}[\p{L}'’-]+)/u,
+        ];
+        for (const re of patrones) {
+            const m = texto.match(re);
+            if (!m) continue;
+            const nombre = this.limpiarNombre(m[1]);
+            if (nombre && !NOMBRES_NO_VALIDOS.has(this.sinTildes(nombre))) return nombre;
+        }
+        return '';
+    }
+
+    /** Respuesta fija (sin IA): no abre sesión, no deriva y no crea lead */
+    private atenderContactoOtro(texto: string, tipo: TipoOtroContacto, previa?: FilaSesion): RespuestaBot {
+        const nombre = this.extraerNombreMensaje(texto) || this.primerNombre(previa?.datos);
+        const respuesta = this.respuestaOtroContacto(tipo, nombre);
+        return {
+            respuesta,
+            mensajes: [{ tipo: 'texto', texto: respuesta }],
+            estado: previa?.estado ?? 'recopilando',
+            accion: 'ninguna',
+            datos: this.normalizarDatos(previa?.datos),
+            faltantes: [],
+            proyectos_enviados: previa?.proyectos_enviados ?? [],
+        };
+    }
+
+    private respuestaOtroContacto(tipo: TipoOtroContacto, nombre: string): string {
+        const n = nombre ? `, ${nombre}` : '';
+
+        if (tipo === 'TRABAJO') {
+            return `Hola${n}. Muchas gracias por su interés en formar parte de ${this.empresa}. Por este medio atendemos principalmente a clientes interesados en nuestros proyectos. Si su perfil se ajusta a alguna de nuestras necesidades, el área encargada se pondrá en contacto con usted.`;
+        }
+
+        return `Hola${n}. Muchas gracias por su interés en brindarnos su propuesta. Si la persona encargada la considera de interés para la empresa, se pondrá en contacto con usted según su evaluación.`;
+    }
     // ───────────────────────── IA ─────────────────────────
 
     private async llamarModelo(sesion: Sesion, proyectos: Proyecto[], primerMensaje: boolean) {

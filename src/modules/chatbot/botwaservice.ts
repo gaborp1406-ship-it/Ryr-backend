@@ -612,7 +612,15 @@ private async yaProcesado(id: string): Promise<boolean> {
         );
         return rows[0];
     }
-
+private async nombreAsesor(id?: number | null): Promise<string> {
+    if (!id) return 'asesor desconocido';
+    try {
+        const r = await this.dataSource.query(`SELECT nombre_abrev FROM per_trabajador WHERE id = $1`, [id]);
+        return r[0]?.nombre_abrev ?? `asesor ${id}`;
+    } catch {
+        return `asesor ${id}`;
+    }
+}
     /**
   * Avisa al asesor según lo que devolvió fn_crear_lead_v8 (mismos avisos que LeadService.crearLead).
   * Nunca lanza error: una notificación fallida no debe romper el flujo del bot.
@@ -733,6 +741,8 @@ private async yaProcesado(id: string): Promise<boolean> {
                 `lead (${etiqueta}) -> accion=${res.accion} id_lead=${res.id_lead ?? '-'} asesor=${res.id_asesor ?? '-'}`,
             );
 
+            
+
             // No se creó lead (sin asesor activo, asesor inválido...): que el caso no se pierda
             if (ACCIONES_SIN_LEAD.includes(res.accion) || (!res.id_lead && res.accion !== 'ALERTA')) {
                 await guardar(p, res.accion, etiqueta);
@@ -765,147 +775,148 @@ private async yaProcesado(id: string): Promise<boolean> {
         return '';
     }
 
-    /**
-     * Deriva al CRM las reservaciones PENDIENTES (leads que llegaron fuera de horario, sin asesor, etc.)
-     * con fn_crear_lead_v8, en el orden en que llegaron. Estados de bot_reservaciones:
-     *   PENDIENTE  -> espera ser derivada            DERIVANDO -> en proceso (evita duplicados)
-     *   DERIVADO   -> ya tiene lead en el CRM        REVISAR   -> falta teléfono/proyecto o asesor inválido: corregir a mano
-     *   ERROR      -> falló 3 veces                  (para reintentar: estado = 'PENDIENTE', intentos = 0)
-     * Si no hay asesores activos se detiene y deja el resto PENDIENTE. Al derivar, el resumen
-     * guardado de cada reservación se ancla al lead creado.
-     */
-    async derivarReservaciones(opts: { ids?: number[]; limite?: number } = {}) {
-        if (this.derivandoReservas) throw new Error('Ya hay una derivación de reservaciones en curso');
+async derivarReservaciones(opts: { ids?: number[]; limite?: number } = {}) {
+    if (this.derivandoReservas) throw new Error('Ya hay una derivación de reservaciones en curso');
 
-        const idFuenteBase = Number(process.env.BOT_ID_FUENTE);
-        const idFuenteForm = Number(process.env.BOT_ID_FUENTE_FORMULARIO || process.env.BOT_ID_FUENTE);
-        const usuario = Number(process.env.BOT_USUARIO_CREACION);
-        if (!idFuenteBase || !usuario) throw new Error('Faltan BOT_ID_FUENTE o BOT_USUARIO_CREACION en el .env');
+    const idFuenteBase = Number(process.env.BOT_ID_FUENTE);
+    const idFuenteForm = Number(process.env.BOT_ID_FUENTE_FORMULARIO || process.env.BOT_ID_FUENTE);
+    const usuario = Number(process.env.BOT_USUARIO_CREACION);
+    if (!idFuenteBase || !usuario) throw new Error('Faltan BOT_ID_FUENTE o BOT_USUARIO_CREACION en el .env');
 
-        this.derivandoReservas = true;
-        const informe = {
-            revisadas: 0,
-            derivadas: 0,
-            pendientes: 0,
-            revisar: 0,
-            errores: 0,
-            sinAsesores: false,
-            detalle: [] as string[],
-        };
+    this.derivandoReservas = true;
+    const informe = {
+        revisadas: 0,
+        derivadas: 0,
+        pendientes: 0,
+        revisar: 0,
+        errores: 0,
+        sinAsesores: false,
+        detalle: [] as string[],
+    };
 
-        try {
-            const limite = Math.min(Math.max(Number(opts.limite) || 200, 1), 1000);
-            const filtrar = !!opts.ids?.length;
-            const candidatas: { id: string }[] = await this.dataSource.query(
-                `SELECT id FROM bot_reservaciones
-                  WHERE estado = 'PENDIENTE' ${filtrar ? 'AND id = ANY($2::bigint[])' : ''}
-                  ORDER BY fecha_creacion, id
-                  LIMIT $1`,
-                filtrar ? [limite, opts.ids] : [limite],
-            );
-
-            for (const { id } of candidatas) {
-                // Se "reserva" la fila: si otro proceso ya la tomó, no se devuelve nada
-                const tomadas = await this.dataSource.query(
-                    `WITH t AS (
-                        UPDATE bot_reservaciones SET estado = 'DERIVANDO'
-                         WHERE id = $1 AND estado = 'PENDIENTE' RETURNING *
-                     ) SELECT * FROM t`,
-                    [id],
-                );
-                const row = tomadas[0];
-                if (!row) continue;
-                informe.revisadas++;
-
-                const etiqueta = `#${row.id} ${row.proyecto_nombre ?? 'sin proyecto'} - ${[row.nombres, row.apellidos].filter(Boolean).join(' ') || row.id_whatsapp}`;
-
-                const fijar = (
-                    estado: string,
-                    error: string | null,
-                    extra: { idLead?: string; accionCrm?: string; sumarIntento?: boolean } = {},
-                ) =>
-                    this.dataSource.query(
-                        `UPDATE bot_reservaciones
-                            SET estado = $2::varchar,
-                                error = $3::text,
-                                id_lead = COALESCE($4::bigint, id_lead),
-                                accion_crm = COALESCE($5::varchar, accion_crm),
-                                intentos = intentos + $6::int,
-                                fecha_derivacion = CASE WHEN $7::boolean THEN timezone('America/Lima', now()) ELSE fecha_derivacion END
-                          WHERE id = $1`,
-                        [row.id, estado, error, extra.idLead ?? null, extra.accionCrm ?? null, extra.sumarIntento ? 1 : 0, estado === 'DERIVADO'],
-                    );
-
-                const telefono = this.telefonoReserva(row);
-                if (!telefono) {
-                    await fijar('REVISAR', 'SIN_TELEFONO');
-                    informe.revisar++;
-                    informe.detalle.push(`${etiqueta}: REVISAR (sin teléfono)`);
-                    continue;
-                }
-                if (!row.id_proyecto) {
-                    await fijar('REVISAR', 'SIN_PROYECTO');
-                    informe.revisar++;
-                    informe.detalle.push(`${etiqueta}: REVISAR (sin proyecto)`);
-                    continue;
-                }
-
-                try {
-                    const res = await this.crearLeadCRM({
-                        idAsesor: this.idAsesorBot,
-                        idProyecto: Number(row.id_proyecto),
-                        nombre: [row.nombres, row.apellidos].filter(Boolean).join(' ').trim() || 'Cliente WhatsApp',
-                        dni: row.numero_documento ?? null,
-                        telefono,
-                        idFuente: esOrigenFormulario(row.datos?.origen) ? idFuenteForm : idFuenteBase,
-                        usuario,
-                    });
-                    if (!res) throw new Error('fn_crear_lead_v8 no devolvió resultado');
-
-                    if (res.accion === 'SIN_ASESOR_ACTIVO') {
-                        await fijar('PENDIENTE', res.accion);
-                        informe.pendientes++;
-                        informe.sinAsesores = true;
-                        informe.detalle.push(`${etiqueta}: sin asesores activos, se detiene la derivación`);
-                        break;
-                    }
-
-                    if (ACCIONES_SIN_LEAD.includes(res.accion) || (!res.id_lead && res.accion !== 'ALERTA')) {
-                        const revisar = res.accion === 'ASESOR_INVALIDO';
-                        await fijar(revisar ? 'REVISAR' : 'PENDIENTE', res.accion);
-                        if (revisar) informe.revisar++; else informe.pendientes++;
-                        informe.detalle.push(`${etiqueta}: ${res.accion}`);
-                        continue;
-                    }
-
-                    const idLeadReal = res.id_lead ?? res.id_lead_anterior;
-                    if (!idLeadReal) throw new Error(`fn_crear_lead_v8 (${res.accion}) no devolvió ningún lead`);
-                    const idLead = String(idLeadReal);
-
-                    await fijar('DERIVADO', null, { idLead, accionCrm: res.accion });
-                    await this.anclarResumenReserva(row, idLead);
-                    await this.notificarLead(res);
-                    informe.derivadas++;
-                    informe.detalle.push(`${etiqueta}: ${res.accion} (lead ${idLead}, asesor ${res.id_asesor ?? '-'})`);
-                } catch (e: any) {
-                    const intentos = Number(row.intentos ?? 0) + 1;
-                    const agotada = intentos >= 3;
-                    await fijar(agotada ? 'ERROR' : 'PENDIENTE', String(e?.message ?? e).slice(0, 500), { sumarIntento: true });
-                    if (agotada) informe.errores++; else informe.pendientes++;
-                    informe.detalle.push(`${etiqueta}: ${agotada ? 'ERROR' : 'falló, se reintentará'} (${e?.message})`);
-                    this.logger.error(`derivarReservaciones ${etiqueta}: ${e?.message}`, e?.stack);
-                }
-            }
-        } finally {
-            this.derivandoReservas = false;
-        }
-
-        this.logger.log(
-            `Reservaciones: ${informe.derivadas} derivadas, ${informe.pendientes} pendientes, ${informe.revisar} por revisar, ${informe.errores} con error`,
+    try {
+        const limite = Math.min(Math.max(Number(opts.limite) || 200, 1), 1000);
+        const filtrar = !!opts.ids?.length;
+        const candidatas: { id: string }[] = await this.dataSource.query(
+            `SELECT id FROM bot_reservaciones
+              WHERE estado = 'PENDIENTE' ${filtrar ? 'AND id = ANY($2::bigint[])' : ''}
+              ORDER BY fecha_creacion, id
+              LIMIT $1`,
+            filtrar ? [limite, opts.ids] : [limite],
         );
-        return informe;
+
+        for (const { id } of candidatas) {
+            // Se "reserva" la fila: si otro proceso ya la tomó, no se devuelve nada
+            const tomadas = await this.dataSource.query(
+                `WITH t AS (
+                    UPDATE bot_reservaciones SET estado = 'DERIVANDO'
+                     WHERE id = $1 AND estado = 'PENDIENTE' RETURNING *
+                 ) SELECT * FROM t`,
+                [id],
+            );
+            const row = tomadas[0];
+            if (!row) continue;
+            informe.revisadas++;
+
+            const etiqueta = `#${row.id} ${row.proyecto_nombre ?? 'sin proyecto'} - ${[row.nombres, row.apellidos].filter(Boolean).join(' ') || row.id_whatsapp}`;
+
+            const fijar = (
+                estado: string,
+                error: string | null,
+                extra: { idLead?: string; accionCrm?: string; sumarIntento?: boolean } = {},
+            ) =>
+                this.dataSource.query(
+                    `UPDATE bot_reservaciones
+                        SET estado = $2::varchar,
+                            error = $3::text,
+                            id_lead = COALESCE($4::bigint, id_lead),
+                            accion_crm = COALESCE($5::varchar, accion_crm),
+                            intentos = intentos + $6::int,
+                            fecha_derivacion = CASE WHEN $7::boolean THEN timezone('America/Lima', now()) ELSE fecha_derivacion END
+                      WHERE id = $1`,
+                    [row.id, estado, error, extra.idLead ?? null, extra.accionCrm ?? null, extra.sumarIntento ? 1 : 0, estado === 'DERIVADO'],
+                );
+
+            const telefono = this.telefonoReserva(row);
+            if (!telefono) {
+                await fijar('REVISAR', 'SIN_TELEFONO');
+                informe.revisar++;
+                informe.detalle.push(`${etiqueta}: REVISAR (sin teléfono)`);
+                continue;
+            }
+            if (!row.id_proyecto) {
+                await fijar('REVISAR', 'SIN_PROYECTO');
+                informe.revisar++;
+                informe.detalle.push(`${etiqueta}: REVISAR (sin proyecto)`);
+                continue;
+            }
+
+            try {
+                const res = await this.crearLeadCRM({
+                    idAsesor: this.idAsesorBot,
+                    idProyecto: Number(row.id_proyecto),
+                    nombre: [row.nombres, row.apellidos].filter(Boolean).join(' ').trim() || 'Cliente WhatsApp',
+                    dni: row.numero_documento ?? null,
+                    telefono,
+                    idFuente: esOrigenFormulario(row.datos?.origen) ? idFuenteForm : idFuenteBase,
+                    usuario,
+                });
+                if (!res) throw new Error('fn_crear_lead_v8 no devolvió resultado');
+
+                if (res.accion === 'SIN_ASESOR_ACTIVO') {
+                    await fijar('PENDIENTE', res.accion);
+                    informe.pendientes++;
+                    informe.sinAsesores = true;
+                    informe.detalle.push(`${etiqueta}: sin asesores activos, se detiene la derivación`);
+                    break;
+                }
+
+                // El cliente ya tiene un lead activo, pero su asesor no está activo:
+                // se deja PENDIENTE (sin notificar, sin sumar intentos) con una nota visible en la vista
+                if (res.accion === 'PENDIENTE_ASESOR_NO_ACTIVO') {
+                    const asesor = await this.nombreAsesor(res.id_asesor_anterior);
+                    const nota = `Lead activo #${res.id_lead_anterior ?? '-'} pertenece a ${asesor}, que no está activo. Derivar cuando esté activo.`;
+                    await fijar('PENDIENTE', nota, { accionCrm: res.accion });
+                    informe.pendientes++;
+                    informe.detalle.push(`${etiqueta}: ${nota}`);
+                    continue;
+                }
+
+                if (ACCIONES_SIN_LEAD.includes(res.accion) || (!res.id_lead && res.accion !== 'ALERTA')) {
+                    const revisar = res.accion === 'ASESOR_INVALIDO';
+                    await fijar(revisar ? 'REVISAR' : 'PENDIENTE', res.accion);
+                    if (revisar) informe.revisar++; else informe.pendientes++;
+                    informe.detalle.push(`${etiqueta}: ${res.accion}`);
+                    continue;
+                }
+
+                const idLeadReal = res.id_lead ?? res.id_lead_anterior;
+                if (!idLeadReal) throw new Error(`fn_crear_lead_v8 (${res.accion}) no devolvió ningún lead`);
+                const idLead = String(idLeadReal);
+
+                await fijar('DERIVADO', null, { idLead, accionCrm: res.accion });
+                await this.anclarResumenReserva(row, idLead);
+                await this.notificarLead(res);
+                informe.derivadas++;
+                informe.detalle.push(`${etiqueta}: ${res.accion} (lead ${idLead}, asesor ${res.id_asesor ?? res.id_asesor_anterior ?? '-'})`);
+            } catch (e: any) {
+                const intentos = Number(row.intentos ?? 0) + 1;
+                const agotada = intentos >= 3;
+                await fijar(agotada ? 'ERROR' : 'PENDIENTE', String(e?.message ?? e).slice(0, 500), { sumarIntento: true });
+                if (agotada) informe.errores++; else informe.pendientes++;
+                informe.detalle.push(`${etiqueta}: ${agotada ? 'ERROR' : 'falló, se reintentará'} (${e?.message})`);
+                this.logger.error(`derivarReservaciones ${etiqueta}: ${e?.message}`, e?.stack);
+            }
+        }
+    } finally {
+        this.derivandoReservas = false;
     }
 
+    this.logger.log(
+        `Reservaciones: ${informe.derivadas} derivadas, ${informe.pendientes} pendientes, ${informe.revisar} por revisar, ${informe.errores} con error`,
+    );
+    return informe;
+}
     /** Ancla al lead creado el resumen que ya tenía la reservación (o lo crea si solo estaba en bot_reservaciones.resumen) */
     private async anclarResumenReserva(row: any, idLead: string) {
         try {
