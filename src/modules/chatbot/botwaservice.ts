@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { DataSource } from 'typeorm';
+import { extraerTextoMensaje, idProyectoTodos, TIPOS_SOLO_TEXTO } from './conversacion.util';
 import { BotService, esOrigenFormulario } from './bot.service';
 import { esMensajeFormulario, parsearTextoFormulario } from './formulario.util';
 import type { Salida, RespuestaBot, LeadPayload } from './bot.service';
@@ -240,6 +241,7 @@ private async yaProcesado(id: string): Promise<boolean> {
         const textos: string[] = [];
         let referral: any;
         let msgSinTexto: any;
+        let sinContenido = false;
 
         for (const msg of msgs) {
             if (!msg?.id || (await this.yaProcesado(msg.id))) continue;
@@ -254,15 +256,19 @@ private async yaProcesado(id: string): Promise<boolean> {
 
             if (msg.referral && !referral) referral = msg.referral;
 
-            const t = this.extraerTexto(msg).trim();
+            const t = extraerTextoMensaje(msg).trim();
             if (t) {
                 if (!textos.includes(t)) textos.push(t);
             } else {
                 // Se deja el tipo en el log para saber qué mandó el cliente (audio, imagen, ubicación...)
-                msgSinTexto = msg;
-                this.logger.warn(`Mensaje tipo "${msg.type}" sin texto de ${to}: ${JSON.stringify(msg).slice(0, 300)}`);
+                // Solo audios, fotos, etc. piden "escríbalo"; un formulario o anuncio ilegible inicia la conversación
+                if (TIPOS_SOLO_TEXTO.includes(msg.type) && !msg.referral) msgSinTexto = msg;
+                else sinContenido = true;
+                this.logger.warn(`Mensaje tipo "${msg.type}" sin texto de ${to}: ${JSON.stringify(msg).slice(0, 3000)}`);
             }
         }
+
+        if (!textos.length && sinContenido) textos.push('Hola, quiero más información');
 
         if (!textos.length) {
             if (msgSinTexto) {
@@ -323,11 +329,7 @@ private async yaProcesado(id: string): Promise<boolean> {
      */
     private async prepararFormularioWa(to: string, texto: string, proyectoReferido?: string): Promise<string | null> {
         try {
-            // Si ya fue atendido hace poco, el aviso tardío/duplicado de Meta se ignora (NO se borra su sesión)
-            if (await this.bot.clienteAtendidoReciente(to)) {
-                this.logger.log(`Formulario repetido de ${to}: ya fue atendido, se ignora`);
-                return null;
-            }
+            
 
             const campos = parsearTextoFormulario(texto);
 
@@ -343,6 +345,11 @@ private async yaProcesado(id: string): Promise<boolean> {
             // Sin proyecto del anuncio: se busca el del formulario que este mismo cliente acaba de enviar (leadgen)
             const telefonos = this.telefonosPosibles(to, campos.telefono);
             if (!idProyecto) idProyecto = await this.proyectoPorFormularioReciente(telefonos);
+
+            if (await this.bot.esFormularioRepetido(to, idProyecto)) {
+                this.logger.log(`Formulario repetido de ${to}: ya fue atendido, se ignora`);
+                return null;
+            }
 
             const pre = await this.bot.precargarLeadFormulario({
                 ...campos,
@@ -844,12 +851,7 @@ async derivarReservaciones(opts: { ids?: number[]; limite?: number } = {}) {
                 informe.detalle.push(`${etiqueta}: REVISAR (sin teléfono)`);
                 continue;
             }
-            if (!row.id_proyecto) {
-                await fijar('REVISAR', 'SIN_PROYECTO');
-                informe.revisar++;
-                informe.detalle.push(`${etiqueta}: REVISAR (sin proyecto)`);
-                continue;
-            }
+            row.id_proyecto = row.id_proyecto || idProyectoTodos();
 
             try {
                 const res = await this.crearLeadCRM({
