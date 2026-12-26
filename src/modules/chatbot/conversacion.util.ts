@@ -20,7 +20,19 @@ const ciudad = () => process.env.BOT_CIUDAD || 'Trujillo';
 const empresa = () => process.env.BOT_EMPRESA || 'R&R Inmobiliaria';
 const bot = () => process.env.BOT_NOMBRE || 'ARIA';
 
+import { esConsultaOficina, textoAtencion } from './horario.util';
+
 interface Msg { role: string; content: string }
+
+/** "Información por favor": pide informes en general, no un detalle para el asesor */
+function esPedidoGeneral(texto: string): boolean {
+    const palabras = texto.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+        .replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
+    const genericas = new Set(('hola buenos buenas buen dia dias tardes noches informacion info informes por favor porfavor porfa para ' +
+        'quiero quisiera necesito deseo solicito pido me podria puede pueden brindar brindarme dar darme dan mas una un la de sobre ' +
+        'los sus departamento departamentos proyecto proyectos pedir saber').split(' '));
+    return palabras.some((p) => /^info(rmacion|rmes)?$/.test(p)) && palabras.every((p) => genericas.has(p));
+}
 
 /** Primera opción que aún no se haya dicho; si ya se dijeron todas, una distinta de la última */
 function elegir(opciones: string[], historial: Msg[]): string {
@@ -107,10 +119,18 @@ export function redactarTurno(p: {
     trasVideo?: boolean;
 }): string {
     const { campo, historial, zonas } = p;
-    const tipo = p.tipo ?? 'ninguna';
+    const dicho = [...historial].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const tipo = esPedidoGeneral(dicho) ? 'ninguna' : p.tipo ?? 'ninguna';
     const primer = (p.nombre ?? '').trim().split(/\s+/)[0];
     const n = primer ? `, ${primer}` : '';
     const opciones = preguntas(campo, zonas);
+
+    // Horario de oficina: responde según la hora y los feriados
+    if (esConsultaOficina(dicho)) {
+        const anterior = [...historial].reverse().find((m) => m.role === 'assistant')?.content ?? '';
+        const yaPreguntado = preguntas(campo, zonas).some((q) => anterior.includes(q));
+        return `${textoAtencion(dicho)}\n\n${yaPreguntado ? SUAVES[campo] ?? '' : elegir(opciones, historial)}`.trim();
+    }
 
     if (tipo !== 'ninguna') {
         const respuesta = elegir(respuestasConsulta(tipo, n), historial);

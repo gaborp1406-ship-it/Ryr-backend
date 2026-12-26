@@ -10,6 +10,7 @@ import { DataSource } from 'typeorm';
 import {
     TipoConsulta, redactarTurno, idProyectoTodos, diasRetomar, PATRON_REINICIA_CONSULTA,
 } from './conversacion.util';
+import { cargarFeriados, feriadoDe, esConsultaOficina, textoAtencion } from './horario.util';
 
 type Rol = 'user' | 'assistant';
 export interface MensajeBot { role: Rol; content: string }
@@ -347,6 +348,7 @@ export class BotService {
         }
 
         const previa = await this.obtenerSesionPrevia(telefono);
+        await cargarFeriados(this.dataSource);
 
         if (previa?.estado === 'recopilando' && previa.retomable && previa.historial?.length && !/[\p{L}\p{N}]/u.test(texto)) {
             return { ...this.respuestaFija(previa, ''), mensajes: [] };
@@ -404,6 +406,12 @@ export class BotService {
         const proyectos = await this.obtenerProyectos();
         if (!proyectos.length) {
             throw new BadRequestException('No hay proyectos activos en gen_proyecto (estado = 1)');
+        }
+
+        if (previa && derivadaPrevia && previa.en_ventana && esConsultaOficina(texto)) {
+            const respuesta = textoAtencion(texto);
+            await this.anotarHistorial(previa, texto, respuesta);
+            return this.respuestaFija(previa, respuesta);
         }
 
         // Cliente derivado hace menos de la ventana (5 h): si no pide algo nuevo, NO se abre otra sesión.
@@ -829,6 +837,7 @@ export class BotService {
         const t = this.limpiarParaPatrones(texto);
         if (!t) return null;
         if (PATRON_MOLESTIA.test(t)) return 'MOLESTIA';
+        if (esConsultaOficina(texto) && !/\bme\b/.test(t)) return null; // pregunta de horario, no reclamo
         if (PATRONES_SIN_CONTACTO.some((re) => re.test(t))) return 'SIN_CONTACTO';
         return null;
     }
@@ -1836,6 +1845,7 @@ Reglas: usa solo lo que consta en DATOS o en la conversación; si un dato no exi
      * Lunes a sábado 9:00 a 20:00 · Domingos 9:30 a 18:30
      */
     enHorarioAtencion(ahora: Date = new Date()): boolean {
+        if (feriadoDe(ahora)) return false;
         const partes = new Intl.DateTimeFormat('en-US', {
             timeZone: 'America/Lima',
             weekday: 'short',
